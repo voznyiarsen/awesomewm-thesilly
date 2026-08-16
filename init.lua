@@ -22,6 +22,8 @@ local module = {
     boxes = {},
     next_id = 1,   -- unique actor ids, so bookkeeping never relies on '#'
     current_sprite = {}, -- per-screen file name of the actor's current sprite
+    current_sprite_path = {}, -- per-screen resolved path of the current sprite
+    current_default_scale = {}, -- per-screen scale the sprite was selected at
     sprite_page = {},    -- per-screen current page of the paged sprite menu
 }
 
@@ -161,40 +163,119 @@ function module.rescan_sprites()
     sprite.clear_cache()
 end
 
--- Rebuild and reopen the sprite menu for `screen` (used by the paged
--- menu's Prev/Next entries, which change the page and must refresh). The
--- row that triggered this already closed the previous menu, so always
--- re-open it on the new page.
-local function rebuild_sprite_menu(screen)
+-- Two-level drill-down menu. The right-click root menu (make_actions) is a
+-- compact list whose two sprite/scale entries open submenus: a paginated
+-- sprite picker (make_sprite_menu) and a scale picker (make_scale_menu).
+-- Submenus are shown through box:show_submenu, which stashes a one-shot
+-- item list in place of the normal context actions.
+
+local make_actions, make_sprite_menu, make_scale_menu
+local open_root_menu, open_submenu, open_sprite_menu, open_scale_menu
+
+local function get_actor(screen)
+    local ctrl = module.controllers[screen and screen.index]
+    return ctrl and ctrl.actor
+end
+
+-- Quantize scales so sprite.load_cached is not flooded with almost-identical
+-- floating-point keys, and clamp to a sane range.
+local function clamp_scale(s)
+    if type(s) ~= "number" or s ~= s or s <= 0 then
+        return 1
+    end
+    s = math.floor(s * 1000 + 0.5) / 1000
+    return math.max(0.05, math.min(64, s))
+end
+
+-- Reload the sprite at `scale` and swap it onto the actor. Used by every
+-- scale action so the collision hull, bbox, wibox size, shape mask and
+-- background image all update together (never scale the wibox alone).
+local function apply_scaled_sprite(screen, path, scale)
     local ctrl = module.controllers[screen.index]
-    if not ctrl or not ctrl.actor then return end
-    local actor = ctrl.actor
-    actor.context_actions = actor.get_context_actions and actor.get_context_actions()
-                            or make_actions(screen)
-    actor:close_menu()
+    if not ctrl or not ctrl.actor or type(path) ~= "string" then
+        return false
+    end
+    scale = clamp_scale(scale)
+    local sp, err = sprite.load_cached(path, scale)
+    if not sp then
+        print("[simplephys] sprite scale failed: " .. tostring(path)
+              .. " (" .. tostring(err) .. ")")
+        return false
+    end
+    ctrl.actor:set_sprite(sp)
+    module.config.sprite = path
+    module.config.sprite_scale = scale
+    physics.invalidate_options()
+    return true
+end
+
+function module.scale_sprite(screen, factor)
+    local idx = screen.index
+    local ctrl = module.controllers[idx]
+    local path = module.current_sprite_path[idx]
+    if not ctrl or not ctrl.actor or not path then return false end
+    local cur = (ctrl.actor.sprite and ctrl.actor.sprite.scale)
+        or module.config.sprite_scale or 1
+    return apply_scaled_sprite(screen, path, cur * factor)
+end
+
+function module.reset_sprite_scale(screen)
+    local idx = screen.index
+    local ctrl = module.controllers[idx]
+    local path = module.current_sprite_path[idx]
+    if not ctrl or not ctrl.actor or not path then return false end
+    local def = module.current_default_scale[idx]
+        or (ctrl.actor.sprite and ctrl.actor.sprite.scale)
+        or module.config.sprite_scale or 1
+    return apply_scaled_sprite(screen, path, def)
+end
+
+function module.set_sprite_scale_percent(screen, pct)
+    local idx = screen.index
+    local ctrl = module.controllers[idx]
+    local path = module.current_sprite_path[idx]
+    if not ctrl or not ctrl.actor or not path then return false end
+    local def = module.current_default_scale[idx]
+        or (ctrl.actor.sprite and ctrl.actor.sprite.scale)
+        or module.config.sprite_scale or 1
+    return apply_scaled_sprite(screen, path, def * (pct / 100))
+end
+
+-- Open a submenu (one-shot item list) or the root menu via the actor.
+function open_submenu(screen, items)
+    local actor = get_actor(screen)
+    if not actor then return end
+    actor:show_submenu(items)
+end
+
+function open_root_menu(screen)
+    local actor = get_actor(screen)
+    if not actor then return end
+    if actor._menu then actor:close_menu() end
     actor:show_menu()
 end
 
--- Build the right-click context menu actions for a screen's controller.
--- The sprite list is paged: only `menu_sprites_per_page` PNGs are shown at
--- once, with Prev/Next entries to walk the rest, so a folder with many
--- sprites stays a small, reachable menu. The current sprite is marked with a
--- leading check.
-local function make_actions(screen)
+function open_sprite_menu(screen)
+    open_submenu(screen, make_sprite_menu(screen))
+end
+
+function open_scale_menu(screen)
+    open_submenu(screen, make_scale_menu(screen))
+end
+
+-- Paginated sprite picker (one level deep from the root menu).
+function make_sprite_menu(screen)
     local idx = screen.index
     local names = list_sprite_pngs()
-
     local per_page = module.config.menu_sprites_per_page or 12
     local pages = math.max(1, math.ceil(#names / per_page))
-
     local page = module.sprite_page[idx] or 1
     if page > pages then page = pages end
     if page < 1 then page = 1 end
     module.sprite_page[idx] = page
 
     local actions = {
-        { "Plushie",        function() module.set_mode(screen, "plushie") end },
-        { "Reset position", function() module.reset(screen) end },
+        { "← Back", function() open_root_menu(screen) end },
     }
 
     if #names == 0 then
@@ -202,48 +283,117 @@ local function make_actions(screen)
         return actions
     end
 
-    local current = module.current_sprite[idx]
-
-    -- Refresh the menu in place (re-close + re-open) after changing page.
-    local function rebuild_menu()
-        rebuild_sprite_menu(screen)
-    end
+    actions[#actions + 1] = {
+        string.format("Page %d/%d", page, pages),
+        function() end,
+    }
 
     if pages > 1 then
         actions[#actions + 1] = {
-            "‹ Prev sprites",
+            "‹ Prev",
             function()
                 module.sprite_page[idx] = ((page - 2) % pages) + 1
-                rebuild_menu()
+                open_sprite_menu(screen)
             end,
         }
     end
 
+    local current = module.current_sprite[idx]
     local first = (page - 1) * per_page + 1
     local last = math.min(#names, first + per_page - 1)
-
     for i = first, last do
         local name = names[i]
         local label = name:match("^(.*)%.png$") or name
         actions[#actions + 1] = {
             (name == current and "✓ " or "  ") .. label,
-            function()
-                module.set_sprite(screen, name)
-            end,
+            function() module.set_sprite(screen, name) end,
         }
     end
 
     if pages > 1 then
         actions[#actions + 1] = {
-            "Next sprites ›",
+            "Next ›",
             function()
                 module.sprite_page[idx] = (page % pages) + 1
-                rebuild_menu()
+                open_sprite_menu(screen)
             end,
         }
     end
 
     return actions
+end
+
+-- Scale picker (one level deep from the root menu). Scaling reloads the
+-- sprite at a new scale and swaps it onto the actor, so everything updates.
+function make_scale_menu(screen)
+    local idx = screen.index
+    local actor = get_actor(screen)
+    local path = module.current_sprite_path[idx]
+
+    local actions = {
+        { "← Back", function() open_root_menu(screen) end },
+    }
+
+    if not actor or not actor.sprite or not path then
+        actions[#actions + 1] = { "  Scaling unavailable", function() end }
+        return actions
+    end
+
+    local cur = actor.sprite.scale or module.config.sprite_scale or 1
+    local def = module.current_default_scale[idx] or cur
+    if def <= 0 then def = 1 end
+    local pct = math.floor((cur / def) * 100 + 0.5)
+
+    actions[#actions + 1] = {
+        string.format("Current: %d%%", pct),
+        function() end,
+    }
+
+    local function row(label, fn)
+        actions[#actions + 1] = {
+            label,
+            function()
+                fn()
+                -- Reopen so the user can click repeatedly and the
+                -- "Current: %" label updates.
+                open_scale_menu(screen)
+            end,
+        }
+    end
+
+    row("Scale up (+10%)",   function() module.scale_sprite(screen, 1.10) end)
+    row("Scale down (-10%)", function() module.scale_sprite(screen, 1 / 1.10) end)
+    row("Double size",       function() module.scale_sprite(screen, 2.0) end)
+    row("Half size",         function() module.scale_sprite(screen, 0.5) end)
+    row("Reset scale",       function() module.reset_sprite_scale(screen) end)
+    row("50%",  function() module.set_sprite_scale_percent(screen, 50) end)
+    row("100%", function() module.set_sprite_scale_percent(screen, 100) end)
+    row("150%", function() module.set_sprite_scale_percent(screen, 150) end)
+    row("200%", function() module.set_sprite_scale_percent(screen, 200) end)
+
+    return actions
+end
+
+-- Root right-click menu: a compact list whose two sprite/scale entries open
+-- the drill-down submenus above.
+function make_actions(screen)
+    local idx = screen.index
+    local actor = get_actor(screen)
+    local current_sprite = module.current_sprite[idx] or "none"
+    local scale_label = "Scale"
+    if actor and actor.sprite and actor.sprite.scale then
+        local def = module.current_default_scale[idx]
+        if def and def > 0 then
+            local pct = math.floor((actor.sprite.scale / def) * 100 + 0.5)
+            scale_label = string.format("Scale: %d%%", pct)
+        end
+    end
+    return {
+        { "Plushie",        function() module.set_mode(screen, "plushie") end },
+        { "Reset position", function() module.reset(screen) end },
+        { "Sprite: " .. current_sprite .. " ▸", function() open_sprite_menu(screen) end },
+        { scale_label .. " ▸",                function() open_scale_menu(screen) end },
+    }
 end
 
 -- Create a plushie actor (a single box with the sprite). The context menu is
@@ -331,6 +481,10 @@ function module.set_mode(screen, mode)
     -- The menu's "*" marker tracks the actor's sprite from the start.
     module.current_sprite[idx] = (type(module.config.sprite) == "string"
         and module.config.sprite:match("[^/]+$")) or nil
+    module.current_sprite_path[idx] = type(module.config.sprite) == "string"
+        and resolve_sprite(module.config.sprite) or nil
+    module.current_default_scale[idx] = (actor.sprite and actor.sprite.scale)
+        or module.config.sprite_scale
 
     make_timer(actor, now_fn)
     actor.last_tick = now_fn()
@@ -401,9 +555,17 @@ function module.set_sprite(screen, name)
     -- physics option, but invalidating after any write to the shared base is
     -- the rule that keeps that cache honest (and it costs one re-merge).
     physics.invalidate_options()
-    module.current_sprite[screen.index] = name
-    -- Refresh the menu so the "*" marker follows the new sprite.
-    ctrl.actor.context_actions = make_actions(screen)
+    -- Track the resolved path and the scale this sprite was selected at, so
+    -- manual scaling can be reset to the chosen size later.
+    module.current_sprite[screen.index] = path:match("[^/]+$") or path
+    module.current_sprite_path[screen.index] = path
+    module.current_default_scale[screen.index] = scale
+    -- Refresh the menu so the marker follows the new sprite.
+    if ctrl.actor.get_context_actions then
+        ctrl.actor.context_actions = ctrl.actor.get_context_actions()
+    else
+        ctrl.actor.context_actions = make_actions(screen)
+    end
 end
 
 -- ---------------------------------------------------------------------------

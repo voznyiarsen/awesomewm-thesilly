@@ -428,13 +428,22 @@ function box:show_menu()
         self:close_menu()
         return
     end
-    -- Rebuild the actions on open so the menu always reflects the current
-    -- sprite directory and the current-sprite marker (e.g. after a swap or
-    -- a directory change), without coupling box.lua to init.lua.
-    if self.get_context_actions then
-        self.context_actions = self.get_context_actions()
+    -- A submenu (e.g. the sprite / scale pickers) may have stashed a one-shot
+    -- item list to show instead of the normal context actions.
+    local items
+    if self._menu_items_override then
+        items = self._menu_items_override
+        self._menu_items_override = nil
+    else
+        -- Rebuild the actions on open so the menu always reflects the current
+        -- sprite directory and the current-sprite marker (e.g. after a swap or
+        -- a directory change), without coupling box.lua to init.lua.
+        if self.get_context_actions then
+            self.context_actions = self.get_context_actions()
+        end
+        items = self.context_actions
     end
-    if not self.context_actions then
+    if not items then
         self:respawn()
         return
     end
@@ -444,7 +453,6 @@ function box:show_menu()
     local row_h = self.config.menu_row_h or 26
     local pad = 5
     local col_w = self.config.menu_width or 190
-    local items = self.context_actions
 
     -- How many rows fit in the workarea, and how many columns that needs.
     local max_rows = math.floor((wa.height - 2 * pad) / row_h)
@@ -532,6 +540,14 @@ function box:show_menu()
         end
         return false
     end)
+end
+
+-- Open a one-shot submenu: show `items` in place of the normal context
+-- actions. Used by the sprite / scale drill-down menus in init.lua.
+function box:show_submenu(items)
+    self:close_menu()
+    self._menu_items_override = items
+    self:show_menu()
 end
 
 function box:close_menu()
