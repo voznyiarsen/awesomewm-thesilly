@@ -11,6 +11,7 @@ local gears = require("gears")
 local wibox = require("wibox")
 local awful = require("awful")
 local GLib = require("lgi").GLib
+local cairo = require("lgi").cairo
 local mousegrabber = mousegrabber
 
 local physics = require("simplephys.physics")
@@ -24,24 +25,22 @@ local function now()
     return GLib.get_monotonic_time() / 1e6
 end
 
--- math.atan2 was removed in Lua 5.4 (math.atan(y, x) took over); LuaJIT and
--- Lua 5.1-5.2 still want the two-argument form, so support both.
-local atan2
-if math.atan2 then
-    atan2 = math.atan2
-else
-    atan2 = function(y, x)
-        if x > 0 then
-            return math.atan(y / x)
-        elseif x < 0 then
-            return math.atan(y / x) + math.pi * (y >= 0 and 1 or -1)
-        elseif y > 0 then
-            return math.pi / 2
-        elseif y < 0 then
-            return -math.pi / 2
-        end
-        return 0
-    end
+-- Two-argument atan: math.atan2 was removed in Lua 5.4 (math.atan(y, x) took
+-- over) while LuaJIT and Lua 5.1-5.2 only have math.atan2. physics.lua already
+-- probes for the working form, so reuse its result instead of duplicating the
+-- detection (one implementation to audit, and no risk of the two layers
+-- disagreeing about which form is available).
+local atan2 = physics.atan2
+
+-- Fully clear a cairo surface (erase every pixel, including alpha) so the
+-- next paint replaces -- rather than blends over -- the previous frame. This
+-- is the core of the inverse-ghosting fix: without it, transparent sprite
+-- texels leave the last frame's pixels showing through.
+local function cairo_clear(cr)
+    cr:save()
+    cr:set_operator(cairo.Operator.CLEAR)
+    cr:paint()
+    cr:restore()
 end
 
 local box = {}
@@ -49,22 +48,29 @@ box.__index = box
 box.now = now
 
 -- Force a wibox to repaint its shape/mask. These are private AwesomeWM APIs
--- that may change between versions, so keep every call in one place; a future
--- Awesome update only requires changing this single helper.
+-- (wibox:_apply_shape, drawable._do_complete_repaint) that may change between
+-- versions, so keep every call in one place: a future Awesome update only
+-- requires changing this single helper. Each call is additionally pcall'd --
+-- if a version drops or renames one of them, the actor degrades to a stale
+-- mask instead of throwing on every frame and taking rc.lua down with it.
 local function force_wibox_redraw(wb)
     if not wb then return end
-    if wb._apply_shape then wb:_apply_shape() end
+    if wb._apply_shape then
+        pcall(wb._apply_shape, wb)
+    end
     if wb._drawable and wb._drawable._do_complete_repaint then
-        wb._drawable:_do_complete_repaint()
+        pcall(wb._drawable._do_complete_repaint, wb._drawable)
     end
 end
 
 -- Load a sprite from config: a string is a PNG path to decode, a table
 -- with .paint is a preloaded sprite object. Returns nil (with a warning)
--- when a path cannot be decoded.
+-- when a path cannot be decoded. Goes through the sprite cache, so
+-- recreating an actor with the same sprite/scale (mode switch, screen
+-- re-add) does not re-decode the PNG or rebuild its hull.
 local function load_sprite(path, scale)
     if type(path) == "string" then
-        local sp, err = sprite.load(path, scale)
+        local sp, err = sprite.load_cached(path, scale)
         if sp then
             return sp
         end
@@ -121,12 +127,16 @@ function box.new(screen, config)
     -- hw/hh are read from `self` (not captured) so a sprite swap resizes
     -- the mask correctly.
     self.wibox:set_shape(function(cr, w, h)
+        -- Erase the previous mask entirely; the sprite paint (SOURCE operator)
+        -- then writes the exact silhouette, so transparent holes and a rotated
+        -- bounding box do not leave stale pixels behind ("inverse ghosting").
+        cairo_clear(cr)
         cr:translate(w / 2, h / 2)
         if self.sprite then
-            -- Reuse the texture paint: translate+rotate+NEAREST blit. On the
-            -- A1 mask surface, painting the sprite's alpha writes the exact
-            -- silhouette (holes included) and leaves no path behind, so the
-            -- later fill() is a no-op.
+            -- Reuse the texture paint: translate+rotate+NEAREST blit with the
+            -- SOURCE operator (set inside sprite.paint), so the A1 mask surface
+            -- gets the exact silhouette (holes included) and old mask fragments
+            -- are replaced, never blended over.
             cr:rotate(self.phys.angle)
             self.sprite.paint(cr)
         else
@@ -165,6 +175,7 @@ function box.new(screen, config)
         awful.button({}, 3, function() self:show_menu() end)
     ))
 
+    self.get_context_actions = config.get_context_actions
     self.context_actions = config.context_actions
     self.spawned = false
 
@@ -188,15 +199,25 @@ function box:set_sprite(sp)
     self.sprite = sp
     if sp then
         self.w, self.h = sp.bw, sp.bh
+        -- The sprite hull is centred on its centre of mass (see sprite.lua),
+        -- so the body pivot IS the COM and the sprite's bbox centre sits at
+        -- (-com_x, -com_y) in the body frame. Rendering compensates for the
+        -- offset, and grabbing adds it back when classifying faces against
+        -- the sprite's visible bbox.
+        self.com_x, self.com_y = sp.com_x or 0, sp.com_y or 0
     else
         self.w, self.h = self.config.size, self.config.size
+        self.com_x, self.com_y = 0, 0
     end
     self.hw = self.w / 2
     self.hh = self.h / 2
     self.size = math.max(self.w, self.h)
 
     -- Surface must fit the box's diagonal at 45 deg plus the grab handle tab.
-    self.vis = math.ceil(self.size * math.sqrt(2))
+    -- A COM-centred sprite additionally ORBITS its bbox centre around the
+    -- pivot at radius |com| while spinning, so that reach is added too.
+    local com_r = math.sqrt(self.com_x * self.com_x + self.com_y * self.com_y)
+    self.vis = math.ceil(self.size * math.sqrt(2) + 2 * com_r)
              + 2 * self.config.border_width
              + 2 * self.tab_out
 
@@ -216,9 +237,22 @@ function box:set_sprite(sp)
         self.config.no_snap = true
     else
         self.phys = physics.new_box(cx, cy, self.w, self.h)
+        -- Swapping a polygon hull back to a plain OBB must also drop the
+        -- no_snap override this function set, or the box would keep the
+        -- polygon's "rest at any angle" behaviour. Use an explicit false
+        -- (not nil) so the box truly snaps to its stable axis-aligned pose
+        -- instead of silently inheriting the global no_snap default.
+        self.config.no_snap = false
     end
+    -- physics caches the merged option table on the config; the two writes
+    -- above happen AFTER the actor has been stepping, so without an explicit
+    -- invalidation the simulation would keep using the previous no_snap.
+    physics.invalidate_options(self.config)
     self.phys.vx, self.phys.vy = vx, vy
     self.phys.angle, self.phys.omega = angle, omega
+    -- The body was reshaped: the previous frame's settling contact no longer
+    -- describes this hull.
+    physics.wake(self.phys)
 
     if self.wibox then
         -- The set_shape closure reads self.sprite / self.phys dynamically
@@ -227,23 +261,49 @@ function box:set_sprite(sp)
         -- Resize the surface (it must fit the new sprite's diagonal) and
         -- repaint immediately.
         self.wibox:geometry { width = self.vis, height = self.vis }
+        self.wibox.bg = sp and "#00000000" or self.config.color
         self:set_bgimage(sp)
         self._last_angle = nil
-        self:set_geometry()
         -- The new hull may overlap an obstacle at the current pose; ease it
-        -- free like a fresh spawn.
+        -- free like a fresh spawn, then publish the corrected position --
+        -- unclip moves the body, so rendering before it would show the old
+        -- (clipped) pose until the next frame.
         physics.unclip(self.phys, self:obstacles(), self.config)
+        self:set_geometry()
     end
 end
 
 -- Paint the sprite texture as the wibox's background image. The closure
 -- captures the sprite object, so it must be re-installed on every swap.
+-- Passing nil clears the background image instead of installing a callback:
+-- the callback dereferences sprite.bw / sprite.paint, so a nil sprite would
+-- turn every repaint into an error (set_sprite(nil) is the coloured-box
+-- fallback path, e.g. when a PNG fails to decode at runtime).
 function box:set_bgimage(sp)
+    if not self.wibox then return end
+    if not sp then
+        self.wibox:set_bgimage(nil)
+        return
+    end
     self.wibox:set_bgimage(function(context, cr, w, h, sprite, ref)
         cr:save()
+        -- Clear the previous frame first: the wibox background is fully
+        -- transparent, and without an explicit clear the transparent parts of
+        -- the sprite would leave old pixels showing through (inverse
+        -- ghosting). sprite.paint() uses the SOURCE operator so it replaces
+        -- the (now-cleared) surface, transparent texels included.
+        cr:set_operator(cairo.Operator.CLEAR)
+        cr:paint()
+        cr:set_operator(cairo.Operator.OVER)
         cr:translate(w / 2, h / 2)
         cr:rotate(ref.phys.angle)
-        cr:rectangle(-sprite.bw / 2, -sprite.bh / 2, sprite.bw, sprite.bh)
+        -- The sprite's bbox is centred at (-com_x, -com_y) in the COM-based
+        -- body frame, so the clip rect that bounds the repaint must be
+        -- offset there too, or the texture would be painted over by the
+        -- surrounding surface.
+        cr:rectangle(-sprite.com_x - sprite.bw / 2,
+                     -sprite.com_y - sprite.bh / 2,
+                     sprite.bw, sprite.bh)
         cr:clip()
         sprite.paint(cr)
         cr:restore()
@@ -255,6 +315,8 @@ function box:workarea()
 end
 
 function box:set_geometry()
+    -- destroy() drops the wibox; a queued timer tick must not resurrect it.
+    if not self.wibox then return end
     local half = self.vis / 2
     local x = math.floor(self.phys.cx - half + 0.5)
     local y = math.floor(self.phys.cy - half + 0.5)
@@ -288,6 +350,8 @@ function box:respawn()
     self.phys.angle = 0
     self.phys.omega = 0
     self.grab_side = nil
+    -- Teleported: drop any settling state from the old position.
+    physics.wake(self.phys)
     -- On AwesomeWM restart the wiboxes are destroyed and recreated, so a fresh
     -- box is planted at the workarea centre -- which may happen to overlap a
     -- floating client or sit flush under the wibar. Push it free along the
@@ -303,8 +367,16 @@ function box:reset_position()
     self:respawn()
 end
 
--- Stop the drive timer and hide the wibox. Used when switching modes.
+-- Stop the drive timer and tear the actor down. Used when switching modes and
+-- when a screen goes away.
 -- (awesome 4.3's gears.timer has no finish(); stop() is the port.)
+--
+-- AwesomeWM 4.3 has no public wibox destructor: a wibox disappears when it is
+-- hidden AND nothing references it any more. The set_shape and bgimage
+-- callbacks installed by this actor capture `self` (and the sprite surface),
+-- so they are cleared explicitly -- otherwise every mode switch would leave a
+-- retained closure graph holding a cairo surface alive for the rest of the
+-- session.
 function box:destroy()
     self:close_menu()
     -- Stop an active mousegrabber: a grab in progress while switching modes
@@ -314,8 +386,20 @@ function box:destroy()
         self.grabbing = false
         self.grab_side = nil
     end
-    if self.timer then self.timer:stop() end
-    if self.wibox then self.wibox.visible = false end
+    if self.timer then
+        self.timer:stop()
+        self.timer = nil
+    end
+    if self.wibox then
+        local wb = self.wibox
+        wb.visible = false
+        -- Drop the callbacks that capture this actor and its sprite.
+        pcall(function() wb:set_bgimage(nil) end)
+        pcall(function() wb:set_shape(nil) end)
+        pcall(function() wb:buttons({}) end)
+        self.wibox = nil
+    end
+    self.sprite = nil
     self.spawned = false
 end
 
@@ -324,7 +408,14 @@ end
 -- the physics actor is hidden so it doesn't paint over the fullscreen client.
 function box:set_visible(visible)
     if self.wibox then self.wibox.visible = visible end
-    if self._menu then self._menu.visible = visible end
+    -- Hiding CLOSES the menu instead of merely hiding it: a menu that is only
+    -- made invisible stays alive, so when the actor becomes visible again (the
+    -- fullscreen client closed, possibly minutes later) a stale menu would pop
+    -- back onto the screen at its old position. Closing also releases its
+    -- key grabber.
+    if not visible then
+        self:close_menu()
+    end
     -- A hidden actor must not keep following the mouse invisibly; release any
     -- active grab so the body stops tracking the cursor.
     if not visible and self.grabbing then
@@ -333,18 +424,31 @@ function box:set_visible(visible)
         self.grab_side = nil
         self.grab_lx, self.grab_ly = 0, 0
         self.phys.vx, self.phys.vy, self.phys.omega = 0, 0, 0
+        physics.wake(self.phys)
     end
 end
 
--- Right-click context menu. Replaces awful.menu: a tiny wibox with a vertical
--- stack of clickable rows. No mousegrabber is involved, so the menu can never
--- trap or block mouse input (awful.menu runs an internal grabber to catch
--- outside clicks, which fights our grab() grabber and freezes the pointer).
+-- Right-click context menu. Replaces awful.menu: a tiny wibox with clickable
+-- rows. No mousegrabber is involved, so the menu can never trap or block mouse
+-- input (awful.menu runs an internal grabber to catch outside clicks, which
+-- fights our grab() grabber and freezes the pointer).
+--
+-- The row count is data-driven (one entry per PNG in the sprite dir), so the
+-- menu must not assume it fits: rows are laid out in COLUMNS capped to the
+-- workarea height. Without that, a sprite folder with a few dozen files
+-- produced a menu taller than the screen whose lower half was unreachable
+-- (and a negative y from the placement clamp).
 -- Esc or re-clicking the box closes it.
 function box:show_menu()
     if self._menu then
         self:close_menu()
         return
+    end
+    -- Rebuild the actions on open so the menu always reflects the current
+    -- sprite directory and the current-sprite marker (e.g. after a swap or
+    -- a directory change), without coupling box.lua to init.lua.
+    if self.get_context_actions then
+        self.context_actions = self.get_context_actions()
     end
     if not self.context_actions then
         self:respawn()
@@ -353,15 +457,30 @@ function box:show_menu()
 
     local coords = mouse.coords()
     local wa = self.screen.workarea
-    local row_h, pad = 26, 5
-    local width, height = 190, #self.context_actions * row_h + 2 * pad
+    local row_h = self.config.menu_row_h or 26
+    local pad = 5
+    local col_w = self.config.menu_width or 190
+    local items = self.context_actions
+
+    -- How many rows fit in the workarea, and how many columns that needs.
+    local max_rows = math.floor((wa.height - 2 * pad) / row_h)
+    if max_rows < 1 then max_rows = 1 end
+    local rows_per_col = math.min(#items, max_rows)
+    local ncols = math.ceil(#items / rows_per_col)
+    -- Never grow wider than the workarea either; if even that is not enough,
+    -- the remaining entries are dropped rather than drawn off-screen.
+    local max_cols = math.max(1, math.floor(wa.width / col_w))
+    if ncols > max_cols then ncols = max_cols end
+
+    local width = ncols * col_w
+    local height = rows_per_col * row_h + 2 * pad
 
     local m = wibox {
         screen = self.screen,
         ontop = true,
         visible = true,
-        x = math.min(coords.x + 4, wa.x + wa.width - width),
-        y = math.min(coords.y + 4, wa.y + wa.height - height),
+        x = math.max(wa.x, math.min(coords.x + 4, wa.x + wa.width - width)),
+        y = math.max(wa.y, math.min(coords.y + 4, wa.y + wa.height - height)),
         width = width,
         height = height,
         bg = "#262626f2",
@@ -370,8 +489,15 @@ function box:show_menu()
     }
     self._menu = m
 
-    local rows = wibox.layout.fixed.vertical()
-    for _, item in ipairs(self.context_actions) do
+    local columns = wibox.layout.fixed.horizontal()
+    local col, in_col = nil, 0
+    local shown = math.min(#items, ncols * rows_per_col)
+    for i = 1, shown do
+        local item = items[i]
+        if in_col == 0 then
+            col = wibox.layout.fixed.vertical()
+            columns:add(wibox.container.constraint(col, "exact", col_w))
+        end
         local row = wibox.container.background(wibox.widget.textbox(item[1]))
         row:set_fg("#eeeeee")
         row:connect_signal("mouse::enter", function() row:set_bg("#3d6ea5") end)
@@ -383,14 +509,52 @@ function box:show_menu()
             end),
             awful.button({}, 3, function() self:close_menu() end)
         ))
-        rows:add(wibox.container.margin(row, 10, 10, 4, 4))
+        col:add(wibox.container.margin(row, 10, 10, 4, 4))
+        in_col = in_col + 1
+        if in_col >= rows_per_col then in_col = 0 end
     end
     -- Right-clicking the menu background also closes it.
     m:buttons(gears.table.join(awful.button({}, 3, function() self:close_menu() end)))
-    m:set_widget(rows)
+    m:set_widget(columns)
+
+    -- Escape closes the menu. The comment above promised this behaviour but
+    -- nothing implemented it, so the only way out was clicking. The grabber is
+    -- always torn down by close_menu (which every exit path calls, including
+    -- destroy() and set_visible(false)), so the keyboard cannot stay captured
+    -- with no menu on screen.
+    --
+    -- The keyboard grab is DEFERRED until show_menu returns. Grabbing the
+    -- keyboard from inside a button callback deadlocks the pointer in
+    -- AwesomeWM: the press activates the wibox's synchronous passive pointer
+    -- grab, and the keygrabber's xcb_grab_keyboard issued while that grab is
+    -- still frozen makes the later allow_events unable to release the pointer.
+    -- The mouse then stays frozen -- dead cursor, dead menu -- until the wibox
+    -- (and its grab) is destroyed. Running the grab on the next main-loop
+    -- iteration gets it out of the event handler, after the pointer grab has
+    -- been allowed. The grab is only taken if the menu is still open, and
+    -- close_menu clears self._menu_grabber, so a menu closed before the
+    -- deferred call runs cannot leave the keyboard captured.
+    GLib.idle_add(GLib.PRIORITY_DEFAULT, function()
+        if self._menu ~= m then
+            return false
+        end
+        local ok, grabber = pcall(awful.keygrabber.run, function(_, key, event)
+            if event == "press" and (key == "Escape" or key == "q") then
+                self:close_menu()
+            end
+        end)
+        if ok then
+            self._menu_grabber = grabber
+        end
+        return false
+    end)
 end
 
 function box:close_menu()
+    if self._menu_grabber then
+        pcall(awful.keygrabber.stop, self._menu_grabber)
+        self._menu_grabber = nil
+    end
     if self._menu then
         self._menu.visible = false
         self._menu = nil
@@ -399,10 +563,10 @@ end
 
 -- Per-screen obstacle cache. The heavy scan (client.get + geometry per
 -- client) only runs when a relevant property changes (signals wired in
--- init.lua call box.invalidate_obstacles) or at most every 0.5s as a safety
--- net for unmodeled changes (workarea, stacking). Static windows -- the
--- common case -- hit the cache every frame, so we avoid scanning all clients
--- 120× per second per actor.
+-- init.lua call box.invalidate_obstacles) or at most every obstacle_cache_ttl
+-- seconds as a safety net for unmodeled changes (workarea, stacking). Static
+-- windows -- the common case -- hit the cache every frame, so we avoid
+-- scanning all clients 120× per second per actor.
 local obstacle_state = {}
 
 function box.invalidate_obstacles(screen)
@@ -418,15 +582,16 @@ function box:obstacles()
     local idx = self.screen.index
     local st = obstacle_state[idx]
     if not st then
-        st = { dirty = true, list = nil, track = {}, occ = {}, seen = {},
-               last_build = 0 }
+        st = { dirty = true, list = {}, track = {}, occ = {}, seen = {},
+               pieces = {}, last_build = 0 }
         obstacle_state[idx] = st
     end
     local t = now()
     -- Rebuild on a dirty flag (set by client/screen signals) or, as a safety
-    -- net for changes we don't get an explicit signal for, at most every 0.5s.
-    if st.dirty or (t - st.last_build) > 0.5 then
-        st.list = box._build_obstacles(self.screen, st)
+    -- net for changes we don't get an explicit signal for, periodically.
+    local ttl = self.config.obstacle_cache_ttl or 0.5
+    if st.dirty or (t - st.last_build) > ttl then
+        st.list = box._build_obstacles(self.screen, st, self.config)
         st.dirty = false
         st.last_build = t
     end
@@ -434,29 +599,52 @@ function box:obstacles()
 end
 
 -- Build the obstacle list for `screen` (called only on cache miss). The screen
--- edges act as thick walls (a typical fling moves the box only a few px per
--- sub-step, so 8px walls hold; a box that escapes is caught by the off-screen
--- recovery in step()). Each visible FLOATING window becomes one or more
--- collision obstacles carrying its per-second velocity (tracked across
--- rebuilds). Parts of a floating window that are VISUALLY OBSCURED by a fixed
--- (non-floating) window stacked above it are not collidable: client.get(...,
--- true) returns clients top-to-bottom, so the fixed windows already walked
--- are exactly the occluders above the floating window about to be emitted;
--- each float is carved (axis-aligned rectangle subtraction) into its visible
--- pieces only.
-function box._build_obstacles(screen, st)
+-- edges act as thick walls (config.wall_thickness, 8px by default: a typical
+-- fling moves the box only a few px per sub-step, so 8px holds; a box that
+-- escapes is caught by the off-screen recovery in step()). Each visible
+-- FLOATING window becomes one or more collision obstacles carrying its
+-- per-second velocity (tracked across rebuilds). Parts of a floating window
+-- that are VISUALLY OBSCURED by a fixed (non-floating) window stacked above it
+-- are not collidable: client.get(s, true) returns clients in stacking order
+-- from TOP to BOTTOM (AwesomeWM 4.3 documents this on the `stacked` argument
+-- of awful.client.visible/tiled/next, which forward it verbatim), so the fixed
+-- windows already walked are exactly the occluders above the floating window
+-- about to be emitted; each float is carved (axis-aligned rectangle
+-- subtraction) into its visible pieces only. If a future Awesome ever reversed
+-- that order the carve would mask against the wrong set, so the assumption is
+-- called out here explicitly.
+--
+-- The obstacle tables are POOLED in st.list: a rebuild overwrites the existing
+-- entries in place and only allocates when the count grows. Rebuilds are rare
+-- now (signal-driven), but they used to allocate a fresh table per wall, per
+-- window and per carve piece every time.
+function box._build_obstacles(screen, st, config)
     local a = screen.workarea
-    local w = 8
-    local list = {
-        { x = a.x - w, y = a.y, w = w, h = a.height, vx = 0, vy = 0 },       -- left
-        { x = a.x + a.width, y = a.y, w = w, h = a.height, vx = 0, vy = 0 },  -- right
-        { x = a.x, y = a.y - w, w = a.width, h = w, vx = 0, vy = 0 },        -- ceiling
-        { x = a.x, y = a.y + a.height, w = a.width, h = w, vx = 0, vy = 0 },  -- floor
-    }
-    local n = 5
+    local w = (config and config.wall_thickness) or 8
+    local list = st.list or {}
+    st.list = list
+
+    local n = 0
+    local function emit(x, y, ow, oh, vx, vy)
+        n = n + 1
+        local o = list[n]
+        if not o then o = {}; list[n] = o end
+        o.x, o.y, o.w, o.h, o.vx, o.vy = x, y, ow, oh, vx, vy
+        return o
+    end
+
+    emit(a.x - w, a.y, w, a.height, 0, 0)             -- left
+    emit(a.x + a.width, a.y, w, a.height, 0, 0)       -- right
+    emit(a.x, a.y - w, a.width, w, 0, 0)              -- ceiling
+    emit(a.x, a.y + a.height, a.width, w, 0, 0)       -- floor
 
     local track, occ, seen = st.track, st.occ, st.seen
     for k in pairs(seen) do seen[k] = nil end
+
+    -- Scratch rect reused for the window being carved (carve.subtract never
+    -- retains or mutates its input).
+    st.win = st.win or {}
+    local win = st.win
 
     local t = now()
     local clients = client.get(screen, true)
@@ -484,16 +672,17 @@ function box._build_obstacles(screen, st)
 
                 -- Normalize geometry() ({x,y,width,height}) to the obstacle
                 -- keys ({x,y,w,h}) used by the physics layer and the carver.
-                local win = { x = g.x, y = g.y, w = g.width, h = g.height }
+                win.x, win.y, win.w, win.h = g.x, g.y, g.width, g.height
 
-                -- Only the unobscured pieces collide.
-                local pieces = (oc > 0 and carve.subtract(win, occ, oc))
-                              or { win }
-                for i = 1, #pieces do
-                    local p = pieces[i]
-                    list[n] = { x = p.x, y = p.y, w = p.w, h = p.h,
-                                vx = vx, vy = vy }
-                    n = n + 1
+                if oc > 0 then
+                    -- Only the unobscured pieces collide.
+                    local pieces = carve.subtract(win, occ, oc, nil, st.pieces)
+                    for i = 1, #pieces do
+                        local p = pieces[i]
+                        emit(p.x, p.y, p.w, p.h, vx, vy)
+                    end
+                else
+                    emit(win.x, win.y, win.w, win.h, vx, vy)
                 end
             end
         else
@@ -520,6 +709,9 @@ function box._build_obstacles(screen, st)
         end
     end
     for i = oc + 1, #occ do occ[i] = nil end
+    -- Trim pooled entries beyond the current count: #list is what the physics
+    -- loop iterates, so leftovers from a rebuild with more windows must go.
+    for i = #list, n + 1, -1 do list[i] = nil end
     -- Drop velocity-tracking entries for clients no longer present so the
     -- table cannot grow without bound across restarts / client closures.
     for c in pairs(track) do
@@ -563,10 +755,17 @@ function box:grab_step(dt)
     local px, py = self.grab_mx, self.grab_my
 
     if self.grab_side == "center" then
-        self.phys.cx, self.phys.cy = px, py
+        -- Pin the grabbed local point to the cursor. With a COM-centred
+        -- pivot the bbox centre is not the pivot, so gluing the pivot to
+        -- the cursor (the old behaviour) would make a sprite with an
+        -- asymmetric silhouette visibly drift off the pointer; keeping the
+        -- grab point glued holds the figure exactly where it was caught.
+        local cos_a, sin_a = math.cos(self.phys.angle), math.sin(self.phys.angle)
+        self.phys.cx = px - (self.grab_lx * cos_a - self.grab_ly * sin_a)
+        self.phys.cy = py - (self.grab_lx * sin_a + self.grab_ly * cos_a)
     else
-        -- Pendulum: rod from the pivot (cursor) to the box center, length
-        -- = distance from the center to the grabbed anchor point. phi is
+        -- Pendulum: rod from the pivot (cursor) to the body's COM, length
+        -- = distance from the COM to the grabbed anchor point. phi is
         -- the rod angle, pi/2 is straight down. Tipping it by 180deg keeps
         -- the anchor glued to the pivot as the box rotates.
         local d = self.grab_dist
@@ -612,15 +811,21 @@ function box:record_sample()
 end
 
 -- Decide which face (or the center) is grabbed, given the cursor position
--- in the box's local frame. Returns the side and the anchor point (the
--- point on that face that stays glued to the cursor while dragging).
+-- in the box's BBOX-CENTRE local frame (for sprite bodies the physics pivot
+-- is the hull's COM, so grab() shifts the cursor into this frame before
+-- calling; the anchors returned here are mapped back into the COM frame).
+-- Returns the side and the anchor point (the point on that face that stays
+-- glued to the cursor while dragging).
 function box:classify_grab(lx, ly)
     local hw, hh = self.hw, self.hh
     local clampx = function(v) return math.max(-hw, math.min(v, hw)) end
     local clampy = function(v) return math.max(-hh, math.min(v, hh)) end
     local inner = math.min(hw, hh)
 
-    if lx * lx + ly * ly <= (0.15 * inner) * (0.15 * inner) then
+    -- Grabs inside this fraction of the body's inner radius pin the body to the
+    -- cursor instead of hanging it as a pendulum.
+    local cr = self.config.grab_center_ratio or 0.15
+    if lx * lx + ly * ly <= (cr * inner) * (cr * inner) then
         return "center", lx, ly
     end
 
@@ -656,18 +861,39 @@ function box:grab()
     local dx = coords.x - self.phys.cx
     local dy = coords.y - self.phys.cy
     local cos_a, sin_a = math.cos(self.phys.angle), math.sin(self.phys.angle)
-    -- Cursor position in the box's rotating local frame.
+    -- Cursor position in the box's rotating local frame. The pivot is the
+    -- hull's centre of mass, but the grab faces/anchors are defined on the
+    -- sprite's visible bounding box (whose centre sits at (-com_x, -com_y)
+    -- in the COM frame), so classify in the bbox frame and map the anchor
+    -- back into the COM frame the pendulum actually swings about.
     local lx = cos_a * dx + sin_a * dy
     local ly = -sin_a * dx + cos_a * dy
+    local ox, oy = self.com_x or 0, self.com_y or 0
 
-    self.grab_side, self.grab_lx, self.grab_ly = self:classify_grab(lx, ly)
+    local side, alx, aly = self:classify_grab(lx + ox, ly + oy)
+    self.grab_side = side
+    self.grab_lx = alx - ox
+    self.grab_ly = aly - oy
     self.grab_dist = math.sqrt(self.grab_lx * self.grab_lx
                              + self.grab_ly * self.grab_ly)
+    -- The pendulum in grab_step divides gravity by the rod length, so a
+    -- near-zero rod would produce an absurd angular acceleration (or a
+    -- division by zero). classify_grab already routes true centre grabs to
+    -- the "center" mode, but a very small body can hand back a face anchor
+    -- only a pixel or two from the pivot; treat that as a centre grab and
+    -- floor the length as a second line of defence.
+    if self.grab_side ~= "center" and self.grab_dist < 2 then
+        self.grab_side = "center"
+    end
+    self.grab_dist = math.max(self.grab_dist, 1e-3)
     self.grab_mx, self.grab_my = coords.x, coords.y
     self.pend_w = 0
     self.pivot_samples = {}
     self.phys.vx, self.phys.vy = 0, 0
     self.phys.omega = 0
+    -- The body is now driven by the cursor, not by contacts: any settling
+    -- state from the previous frame is stale.
+    physics.wake(self.phys)
     self.grabbing = true
 
     local ok = pcall(mousegrabber.run, function(m)
@@ -733,9 +959,27 @@ function box:release_toss()
         self.phys.vy = pvy * self.config.throw_multiplier
     end
 
+    -- The body is handed back to the integrator: its settling state predates
+    -- the grab and must not gate the first sub-step of the throw.
+    physics.wake(self.phys)
+
     -- If the body was dragged into geometry while held (it never collides
     -- during a grab), ease it free on release so it doesn't pop violently.
-    physics.unclip(self.phys, self:obstacles(), self.config)
+    -- keep_velocity: the default ejection OVERWRITES vx/vy with a fixed shove,
+    -- which would silently discard the throw the user just performed whenever
+    -- the release happened to overlap a window. Instead, keep the throw and
+    -- only cancel the component driving into the surface, plus a small
+    -- separating nudge so the body actually leaves the seam.
+    local freed, nx, ny = physics.unclip(self.phys, self:obstacles(),
+                                         self.config, nil, true)
+    if freed > 0 then
+        local vn = self.phys.vx * nx + self.phys.vy * ny
+        if vn < 0 then
+            local push = physics.merge_options(self.config).unclip_push * 0.5
+            self.phys.vx = self.phys.vx - vn * nx + nx * push
+            self.phys.vy = self.phys.vy - vn * ny + ny * push
+        end
+    end
 end
 
 return box

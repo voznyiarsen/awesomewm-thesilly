@@ -8,7 +8,9 @@
 local gears = require("gears")
 local awful = require("awful")
 local wibox = require("wibox")
-local Gio = require("lgi").Gio
+local lgi = require("lgi")
+local Gio = lgi.Gio
+local GLib = lgi.GLib
 
 local box = require("simplephys.box")
 local physics = require("simplephys.physics")
@@ -20,6 +22,7 @@ local module = {
     boxes = {},
     next_id = 1,   -- unique actor ids, so bookkeeping never relies on '#'
     current_sprite = {}, -- per-screen file name of the actor's current sprite
+    sprite_page = {},    -- per-screen current page of the paged sprite menu
 }
 
 module.config = {
@@ -58,6 +61,23 @@ module.config = {
 
     grab_tab_len = 10,
     grab_tab_out = 5,
+    -- Grabs within this fraction of the body's inner radius pin the body to
+    -- the cursor instead of hanging it as a pendulum.
+    grab_center_ratio = 0.15,
+
+    -- Integration/collision tunables that used to be hardcoded. All of them
+    -- also have defaults in physics.options / box.lua, so setting them here is
+    -- optional; they are listed to make them discoverable.
+    wall_thickness = 8,        -- px thickness of the screen-edge walls
+    obstacle_cache_ttl = 0.5,  -- s between forced obstacle rescans
+    unclip_push = 90,          -- px/s ejection shove for a wedged body
+    -- Context menu metrics (the menu wraps into columns to stay on screen).
+    menu_row_h = 26,
+    menu_width = 190,
+    -- Compact sprite selection: only this many PNGs are listed per menu
+    -- page, with Prev/Next entries to walk the rest, so a folder with many
+    -- sprites stays a small, reachable menu.
+    menu_sprites_per_page = 12,
 
     -- The plushie sprite, painted instead of a coloured box. Either a bare
     -- file name (resolved against the sprite dir below), a full path, or a
@@ -92,48 +112,149 @@ end
 
 -- Sorted list of *.png file names in the sprite dir (config.sprite_dir
 -- overrides the default). The swap-sprite menu rows are built from this.
-local function list_sprite_pngs()
+--
+-- The result is cached for `sprite_list_ttl` seconds: the list is rebuilt on
+-- every right-click, and a directory scan (one Gio call per entry) in the
+-- middle of opening a menu is a visible stall once the folder holds more than a
+-- handful of sprites.
+local sprite_list_cache, sprite_list_time = nil, -math.huge
+local sprite_list_ttl = 5
+
+local function scan_sprite_pngs()
     local names = {}
     local dir = module.config.sprite_dir or default_sprite_dir()
     -- enumerate_children does not fail on a missing dir; next_file does, so
     -- the whole iteration is pcall'd (a missing dir simply yields no rows).
+    local it
     local ok = pcall(function()
-        local it = Gio.File.new_for_path(dir):enumerate_children("standard::name", 0, nil)
+        it = Gio.File.new_for_path(dir):enumerate_children("standard::name", 0, nil)
         local info = it:next_file()
         while info do
             local n = info:get_name()
-            if n:match("%.png$") then names[#names + 1] = n end
+            -- Case-insensitive: .PNG files are PNGs too.
+            if n:lower():match("%.png$") then names[#names + 1] = n end
             info = it:next_file()
         end
     end)
+    -- Close the enumerator whether or not the walk succeeded: it holds an open
+    -- directory handle until GC otherwise, and on an error path GC is the only
+    -- thing that would ever have closed it.
+    if it then pcall(function() it:close() end) end
     if ok then table.sort(names) end
     return names
 end
 
+local function list_sprite_pngs()
+    local t = (GLib.get_monotonic_time and GLib.get_monotonic_time() / 1e6)
+              or os.time()
+    if not sprite_list_cache or (t - sprite_list_time) > sprite_list_ttl then
+        sprite_list_cache = scan_sprite_pngs()
+        sprite_list_time = t
+    end
+    return sprite_list_cache
+end
+
+-- Forget the cached directory listing (used when the sprite dir is changed at
+-- runtime, so the next menu reflects it immediately).
+function module.rescan_sprites()
+    sprite_list_cache = nil
+    sprite.clear_cache()
+end
+
+-- Rebuild and reopen the sprite menu for `screen` (used by the paged
+-- menu's Prev/Next entries, which change the page and must refresh). The
+-- row that triggered this already closed the previous menu, so always
+-- re-open it on the new page.
+local function rebuild_sprite_menu(screen)
+    local ctrl = module.controllers[screen.index]
+    if not ctrl or not ctrl.actor then return end
+    local actor = ctrl.actor
+    actor.context_actions = actor.get_context_actions and actor.get_context_actions()
+                            or make_actions(screen)
+    actor:close_menu()
+    actor:show_menu()
+end
+
 -- Build the right-click context menu actions for a screen's controller.
+-- The sprite list is paged: only `menu_sprites_per_page` PNGs are shown at
+-- once, with Prev/Next entries to walk the rest, so a folder with many
+-- sprites stays a small, reachable menu. The current sprite is marked with a
+-- leading check.
 local function make_actions(screen)
+    local idx = screen.index
+    local names = list_sprite_pngs()
+
+    local per_page = module.config.menu_sprites_per_page or 12
+    local pages = math.max(1, math.ceil(#names / per_page))
+
+    local page = module.sprite_page[idx] or 1
+    if page > pages then page = pages end
+    if page < 1 then page = 1 end
+    module.sprite_page[idx] = page
+
     local actions = {
         { "Plushie",        function() module.set_mode(screen, "plushie") end },
         { "Reset position", function() module.reset(screen) end },
     }
-    -- One row per PNG in the sprite dir: click to swap the actor's sprite
-    -- live (the body keeps its position and motion). The current sprite is
-    -- marked with a leading "*".
-    local current = module.current_sprite[screen.index]
-    for _, name in ipairs(list_sprite_pngs()) do
-        local label = name:gsub("%.png$", "")
+
+    if #names == 0 then
+        actions[#actions + 1] = { "  (no sprites found)", function() end }
+        return actions
+    end
+
+    local current = module.current_sprite[idx]
+
+    -- Refresh the menu in place (re-close + re-open) after changing page.
+    local function rebuild_menu()
+        rebuild_sprite_menu(screen)
+    end
+
+    if pages > 1 then
         actions[#actions + 1] = {
-            (name == current and "* " or "") .. label,
-            function() module.set_sprite(screen, name) end,
+            "‹ Prev sprites",
+            function()
+                module.sprite_page[idx] = ((page - 2) % pages) + 1
+                rebuild_menu()
+            end,
         }
     end
+
+    local first = (page - 1) * per_page + 1
+    local last = math.min(#names, first + per_page - 1)
+
+    for i = first, last do
+        local name = names[i]
+        local label = name:match("^(.*)%.png$") or name
+        actions[#actions + 1] = {
+            (name == current and "✓ " or "  ") .. label,
+            function()
+                module.set_sprite(screen, name)
+            end,
+        }
+    end
+
+    if pages > 1 then
+        actions[#actions + 1] = {
+            "Next sprites ›",
+            function()
+                module.sprite_page[idx] = (page % pages) + 1
+                rebuild_menu()
+            end,
+        }
+    end
+
     return actions
 end
 
--- Create a plushie actor (a single box with the sprite).
-local function make_plushie(screen, actions)
-    local cfg = setmetatable({ context_actions = actions },
-                             { __index = module.config })
+-- Create a plushie actor (a single box with the sprite). The context menu is
+-- rebuilt lazily on open via get_context_actions, so it always reflects the
+-- current sprite directory and current-sprite marker.
+local function make_plushie(screen)
+    local cfg = setmetatable({
+        get_context_actions = function()
+            return make_actions(screen)
+        end,
+    }, { __index = module.config })
     -- Bare sprite names in the config are resolved against the sprite dir
     -- here, so box.new only ever sees a concrete path.
     cfg.sprite = resolve_sprite(module.config.sprite)
@@ -175,6 +296,11 @@ local function make_timer(actor, now_fn)
     actor.timer:start()
 end
 
+-- Fullscreen visibility tracking is defined further down (it needs the
+-- controller table), but set_mode has to call it the moment it creates an
+-- actor, so forward-declare it here.
+local update_screen_fullscreen
+
 -- Called from rc.lua:
 --   awful.screen.connect_for_each_screen(function(s)
 --       ...
@@ -190,7 +316,6 @@ function module.set_mode(screen, mode)
     mode = mode or "plushie"
     local idx = screen.index
     local ctrl = module.controllers[idx]
-    local actions = make_actions(screen)
 
     if ctrl and ctrl.actor then
         ctrl.actor:destroy()
@@ -198,7 +323,7 @@ function module.set_mode(screen, mode)
     end
 
     local actor, now_fn, box_index
-    actor = make_plushie(screen, actions)
+    actor = make_plushie(screen)
     now_fn = box.now
     box_index = module.next_id
     module.next_id = box_index + 1
@@ -222,6 +347,12 @@ function module.set_mode(screen, mode)
         mode = mode,
         box_index = box_index,
     }
+    -- Apply the current fullscreen state immediately. Visibility is otherwise
+    -- only updated when a fullscreen property/focus signal next fires, so an
+    -- actor created while a fullscreen client is already up (an Awesome
+    -- restart during a video, say) would paint over it until something
+    -- happened to change focus.
+    update_screen_fullscreen(screen)
     return actor
 end
 
@@ -237,27 +368,39 @@ end
 -- dir, or a path). The new sprite is scaled so its largest dimension matches
 -- the current body's, keeping the on-screen size comparable; position, angle
 -- and velocities carry over. The choice also becomes the default for future
--- actors on this screen (module.config.sprite).
+-- actors on this screen (module.config.sprite), together with the scale that
+-- was used -- otherwise recreating the actor (a mode switch, an Awesome
+-- restart) would reload the swapped sprite at the config's original
+-- sprite_scale and it would jump to a different size.
 function module.set_sprite(screen, name)
     local ctrl = module.controllers[screen.index]
     if not ctrl or not ctrl.actor then return end
     local path = resolve_sprite(name)
     -- Probe at scale 1 to learn the native size, then reload at the scale
-    -- that matches the current body's largest dimension.
-    local probe = sprite.load(path, 1)
+    -- that matches the current body's largest dimension. Both go through the
+    -- sprite cache, so the probe is not a second decode.
+    local probe, perr = sprite.load_cached(path, 1)
     if not probe then
-        print("[simplephys] sprite swap failed: " .. path)
+        print("[simplephys] sprite swap failed: " .. path
+              .. " (" .. tostring(perr) .. ")")
         return
     end
     local target = math.max(ctrl.actor.w, ctrl.actor.h)
     local scale = target / math.max(probe.bw, probe.bh)
-    local sp = sprite.load(path, scale)
+    local sp, serr = sprite.load_cached(path, scale)
     if not sp then
-        print("[simplephys] sprite swap failed: " .. path)
+        print("[simplephys] sprite swap failed: " .. path
+              .. " (" .. tostring(serr) .. ")")
         return
     end
     ctrl.actor:set_sprite(sp)
     module.config.sprite = path
+    module.config.sprite_scale = scale
+    -- module.config is the __index base of every actor's config, and physics
+    -- caches its merged option table per config. Neither key written here is a
+    -- physics option, but invalidating after any write to the shared base is
+    -- the rule that keeps that cache honest (and it costs one re-merge).
+    physics.invalidate_options()
     module.current_sprite[screen.index] = name
     -- Refresh the menu so the "*" marker follows the new sprite.
     ctrl.actor.context_actions = make_actions(screen)
@@ -280,8 +423,9 @@ local function has_fullscreen_client(screen)
 end
 
 -- Show or hide the actor on `screen` based on whether a fullscreen client
--- covers it.
-local function update_screen_fullscreen(screen)
+-- covers it. (Declared as a local above so set_mode can call it.)
+function update_screen_fullscreen(screen)
+    if not screen then return end
     local idx = screen.index
     local ctrl = module.controllers[idx]
     if not ctrl or not ctrl.actor or not ctrl.actor.set_visible then
@@ -308,9 +452,15 @@ client.connect_signal("unmanage", function(c)
     if c.screen then update_screen_fullscreen(c.screen) end
 end)
 
--- A client can move to another screen; re-check both the old and new screen.
-client.connect_signal("property::screen", function(c)
-    if c.screen then update_screen_fullscreen(c.screen) end
+-- A client can move to another screen; re-check every screen, since the
+-- screen it left may need to show its actor again (it was hidden behind the
+-- client only on that screen).
+client.connect_signal("property::screen", function(_)
+    for _, ctrl in pairs(module.controllers) do
+        if ctrl.screen then
+            update_screen_fullscreen(ctrl.screen)
+        end
+    end
 end)
 
 -- ---------------------------------------------------------------------------
@@ -337,7 +487,36 @@ client.connect_signal("unmanage", inv_obstacles)
 screen.connect_signal("property::workarea", function(s)
     box.invalidate_obstacles(s)
 end)
+-- A screen going away must take its actor with it: dropping only the obstacle
+-- cache left the actor's wibox, drive timer and (on a stale screen object)
+-- geometry lookups alive forever, which is both a leak and a source of errors
+-- from a timer stepping a body whose screen no longer exists.
+--
+-- s.index is not dependable during removal (the remaining screens are
+-- renumbered), so the controller is located by identity first and only then by
+-- index.
 screen.connect_signal("removed", function(s)
+    local idx, ctrl
+    for i, c in pairs(module.controllers) do
+        if c.screen == s then
+            idx, ctrl = i, c
+            break
+        end
+    end
+    if not ctrl then
+        idx = s and s.index
+        ctrl = idx and module.controllers[idx]
+    end
+
+    if ctrl then
+        if ctrl.actor then
+            pcall(function() ctrl.actor:destroy() end)
+        end
+        if ctrl.box_index then module.boxes[ctrl.box_index] = nil end
+        module.controllers[idx] = nil
+        module.current_sprite[idx] = nil
+    end
+
     box.drop_obstacles(s)
 end)
 

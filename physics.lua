@@ -17,31 +17,47 @@ local function sign(x)
     return x > 0 and 1 or -1
 end
 
--- Normalize an angle into (-π, π].
+-- Normalize an angle into (-π, π]: the upper bound (π) is inclusive, so a raw
+-- π folds to π rather than to -π.
 local function wrap_angle(a)
-    return a - math.floor((a + math.pi) / (2 * math.pi)) * 2 * math.pi
+    local r = a % (2 * math.pi)
+    if r > math.pi then r = r - 2 * math.pi end
+    return r
 end
 
 -- math.atan2(y, x) is the two-argument form on LuaJIT / Lua 5.1-5.2 (and on
 -- Lua 5.3+ it is also available). Lua 5.3/5.4 renamed it to math.atan(y, x),
 -- so support both: prefer math.atan2, otherwise fall back to a manual impl.
+--
+-- The probe for a two-argument math.atan must compare RESULTS, not merely
+-- check that the call succeeds: a one-argument math.atan (Lua 5.1 / LuaJIT)
+-- silently ignores the extra argument, so `pcall(math.atan, 1, 1)` returns
+-- atan(1) = pi/4 -- exactly the correct two-argument answer for (1, 1) -- and
+-- the detection would wrongly conclude that math.atan(y, x) works. atan(0, -1)
+-- separates the two unambiguously: the two-argument form is pi, the
+-- one-argument form is atan(0) = 0.
+local function atan2_fallback(y, x)
+    if x > 0 then
+        return math.atan(y / x)
+    elseif x < 0 then
+        return math.atan(y / x) + math.pi * (y >= 0 and 1 or -1)
+    elseif y > 0 then
+        return math.pi / 2
+    elseif y < 0 then
+        return -math.pi / 2
+    end
+    return 0
+end
+
 local atan2
 if math.atan2 then
     atan2 = math.atan2
-elseif pcall(function() return math.atan(1, 1) end) then
-    atan2 = math.atan
 else
-    atan2 = function(y, x)
-        if x > 0 then
-            return math.atan(y / x)
-        elseif x < 0 then
-            return math.atan(y / x) + math.pi * (y >= 0 and 1 or -1)
-        elseif y > 0 then
-            return math.pi / 2
-        elseif y < 0 then
-            return -math.pi / 2
-        end
-        return 0
+    local ok, v = pcall(math.atan, 0, -1)
+    if ok and type(v) == "number" and math.abs(v - math.pi) < 1e-9 then
+        atan2 = math.atan
+    else
+        atan2 = atan2_fallback
     end
 end
 
@@ -50,21 +66,45 @@ end
 -- so step()/resolve() can call them directly, then aliased onto the `physics`
 -- table for external use.
 local physics = {}
+-- Shared portability/math helpers, exported so the Awesome-facing layers
+-- (box.lua) use exactly one implementation instead of duplicating the
+-- version probe.
+physics.atan2 = atan2
+physics.wrap_angle = wrap_angle
 physics.options = {
     gravity = 980,      -- px/s^2 (Earth-like for typical DPI/font sizes)
     restitution = 0.62, -- bounciness on impact (0 = dead, 1 = superball)
-    damping = 0.9985,   -- air drag applied to velocity every sub-step
+    damping = 0.9985,   -- air drag applied to BOTH velocity axes every sub-step
     friction = 0.92,    -- tangential velocity damping on impact
     max_dt = 0.1,       -- clamp frames at 10fps minimum so restarts/lag
                         -- never freeze the box into slow motion
     substeps = 4,       -- integration sub-steps per frame
     rest_epsilon = 30,  -- impact speeds below this rest instead of bouncing
 
+    -- Adaptive sub-stepping (tunneling control). A sub-step never sweeps more
+    -- than substep_travel px of linear+angular motion; max_substeps caps the
+    -- resulting budget so a pathological velocity cannot stall the main loop.
+    -- The default cap resolves ~8px walls up to roughly 190k px/s at max_dt.
+    substep_travel = 4,   -- px of sweep allowed per sub-step
+    max_substeps = 2400,  -- hard ceiling on sub-steps per frame
+
     -- Rotation. angle is in radians, omega in rad/s.
     spin_damping = 0.995, -- air drag applied to spin every sub-step
     spin_impulse = 0.6,   -- contact friction -> spin coupling strength
     spin_rest = 0.03,     -- spin below this is snapped to 0
     max_spin = 30,        -- rad/s spin cap
+
+    -- Friction model.
+    --   "damping" (default): the historical model -- tangential velocity is
+    --      multiplied by `friction` on impact and bled off by slide_atten
+    --      while resting. Cheap, and the plushie tuning is built on it.
+    --   "impulse": Coulomb friction. The tangential impulse is clamped to
+    --      mu * normal impulse, which is the physically consistent form:
+    --      friction scales with contact load, rolling-without-slip is
+    --      approached instead of approximated, and it cannot compound across
+    --      a varying sub-step count.
+    friction_model = "damping",
+    mu = 0.6,             -- Coulomb friction coefficient (impulse model)
 
     -- Resting contacts (supported from below). The body settles fully, and a
     -- critically-damped angular spring topples corner/edge perches toward
@@ -85,16 +125,87 @@ physics.options = {
     -- has no visible discontinuity. Baumgarte_beta corrects a fraction of
     -- the floor-penetration per sub-step rather than teleporting the body
     -- onto the surface in a single step.
-     rest_atten = 30,      -- exponential decay rate for settling velocity (1/s)
+    rest_atten = 30,      -- exponential decay rate for settling velocity (1/s)
     slide_atten = 3.0,    -- exponential decay rate for horizontal sliding friction while resting
     baumgarte_beta = 0.15, -- fractional positional correction per sub-step
     snap_ease = 0.4,      -- per-frame exponential easing toward the snap target
     max_step_angle = 0.1, -- cap sub-step rotation at ~5.7 deg (radians)
 
-     no_snap = false,     -- bodies that should keep their angle as-is when
-                          -- resting (no topple spring, no axis-aligned snap) so
-                          -- a body lies however it lands
+    -- General (non-settle) contact position correction. Pushing a body out
+    -- by the FULL overlap the instant a contact is detected pops it when
+    -- several contacts fight over the same body (a corner wedged between two
+    -- windows is pushed twice in one pass). Instead, leave contact_slop px of
+    -- allowed penetration and correct contact_beta of the excess per pass,
+    -- letting the sub-steps converge. contact_beta = 1 with slop 0 restores
+    -- the old hard behaviour.
+    contact_slop = 0.5,   -- px of penetration left uncorrected
+    contact_beta = 0.35,  -- fraction of the excess corrected per pass
+
+    -- Resting contact manifold. A body resting on a flat edge really has two
+    -- contact points; resolving only the deepest vertex makes the support
+    -- alternate between them and buzz. Vertices within manifold_tol px of the
+    -- deepest one join the manifold and share the friction/spin impulse, so
+    -- opposing torques cancel and a flat pose rests still.
+    manifold_tol = 1.5,   -- px depth window for a second contact point
+
+    -- Ejection velocity used by physics.unclip when it frees a wedged body.
+    unclip_push = 90,
+
+    no_snap = false,     -- bodies that should keep their angle as-is when
+                         -- resting (no topple spring, no axis-aligned snap) so
+                         -- a body lies however it lands
 }
+
+-- Option validation. A merged option table is the input to every integrator
+-- expression, so a nonsensical value (a negative damping factor, a zero
+-- max_dt, a NaN leaked in from a user config) does not merely look wrong --
+-- it makes the simulation explode or divide by zero. Clamp the merged copy
+-- once, at merge time, instead of defending inside the hot loops. The
+-- caller's own table is never modified: only the cached merge is sanitised.
+local function clampn(v, lo, hi, fallback)
+    if type(v) ~= "number" or v ~= v then return fallback end
+    if lo and v < lo then return lo end
+    if hi and v > hi then return hi end
+    return v
+end
+
+local function clamp_options(o)
+    local d = physics.options
+    -- Unit-interval factors: a per-sub-step multiplier outside [0, 1] either
+    -- adds energy every sub-step (>1) or flips the sign of the velocity (<0).
+    o.restitution  = clampn(o.restitution, 0, 1, d.restitution)
+    o.damping      = clampn(o.damping, 0, 1, d.damping)
+    o.friction     = clampn(o.friction, 0, 1, d.friction)
+    o.spin_damping = clampn(o.spin_damping, 0, 1, d.spin_damping)
+    o.rest_damping = clampn(o.rest_damping, 0, 1, d.rest_damping)
+    o.baumgarte_beta = clampn(o.baumgarte_beta, 0, 1, d.baumgarte_beta)
+    o.contact_beta = clampn(o.contact_beta, 0, 1, d.contact_beta)
+    o.snap_ease    = clampn(o.snap_ease, 0, 1, d.snap_ease)
+    -- Non-negative rates and thresholds.
+    o.gravity      = clampn(o.gravity, nil, nil, d.gravity)
+    o.rest_atten   = clampn(o.rest_atten, 0, nil, d.rest_atten)
+    o.slide_atten  = clampn(o.slide_atten, 0, nil, d.slide_atten)
+    o.tip_spring   = clampn(o.tip_spring, 0, nil, d.tip_spring)
+    o.spin_impulse = clampn(o.spin_impulse, 0, nil, d.spin_impulse)
+    o.mu           = clampn(o.mu, 0, nil, d.mu)
+    o.rest_epsilon = clampn(o.rest_epsilon, 0, nil, d.rest_epsilon)
+    o.sleep_speed  = clampn(o.sleep_speed, 0, nil, d.sleep_speed)
+    o.snap_angle   = clampn(o.snap_angle, 0, nil, d.snap_angle)
+    o.snap_spin    = clampn(o.snap_spin, 0, nil, d.snap_spin)
+    o.spin_rest    = clampn(o.spin_rest, 0, nil, d.spin_rest)
+    o.contact_slop = clampn(o.contact_slop, 0, nil, d.contact_slop)
+    o.unclip_push  = clampn(o.unclip_push, 0, nil, d.unclip_push)
+    -- Strictly positive: these are divisors or step budgets.
+    o.max_dt       = clampn(o.max_dt, 1e-4, 10, d.max_dt)
+    o.max_spin     = clampn(o.max_spin, 1e-3, nil, d.max_spin)
+    o.max_step_angle = clampn(o.max_step_angle, 1e-4, math.pi, d.max_step_angle)
+    o.substep_travel = clampn(o.substep_travel, 0.25, nil, d.substep_travel)
+    o.substeps     = math.floor(clampn(o.substeps, 1, 1000, d.substeps))
+    o.max_substeps = math.floor(clampn(o.max_substeps, o.substeps, 100000,
+                                       d.max_substeps))
+    return o
+end
+physics.clamp_options = clamp_options
 
 -- Merge a caller option table over the defaults. Each known option is read
 -- from `opt` via the `[]` operator, which respects metatable __index, so a
@@ -102,11 +213,29 @@ physics.options = {
 -- slide_atten) through `__index = module.config` actually sees them. The
 -- result is cached on the caller's table (rawset), so per-frame stepping costs
 -- no table churn; pass nil to fall back to the shared defaults.
+--
+-- The cache is only valid while the config is unchanged. Callers that mutate
+-- a config after stepping has begun (box:set_sprite flips no_snap when the
+-- body becomes a polygon hull) MUST call physics.invalidate_options, or the
+-- stale merge would silently keep the old value forever. Mutating a shared
+-- base table that other configs inherit from is covered by the generation
+-- counter: physics.invalidate_options() with no argument invalidates every
+-- cached merge in the process.
+local options_generation = 0
+
+function physics.invalidate_options(cfg)
+    if cfg ~= nil then
+        rawset(cfg, "__merged_options", nil)
+    else
+        options_generation = options_generation + 1
+    end
+end
+
 local function merge_options(opt)
     if not opt then return physics.options end
 
     local merged = rawget(opt, "__merged_options")
-    if not merged then
+    if not merged or merged.__gen ~= options_generation then
         merged = {}
         for k, default in pairs(physics.options) do
             local v = opt[k]
@@ -116,11 +245,14 @@ local function merge_options(opt)
                 merged[k] = default
             end
         end
+        merged.__gen = options_generation
+        clamp_options(merged)
         rawset(opt, "__merged_options", merged)
     end
 
     return merged
 end
+physics.merge_options = merge_options
 
 -- The axis-aligned orientation (multiple of pi/2) nearest to `angle`. On
 -- exact ties (diagonal, ~45+90k deg) it prefers the flatter pose (a multiple
@@ -142,31 +274,79 @@ local function stable_target(angle)
 end
 physics.stable_target = stable_target
 
+-- Area centroid of a convex polygon given as a flat local-vertex list. For a
+-- symmetric box this is the pivot (0, 0); for a sprite hull built around the
+-- sprite's BOUNDING-BOX centre it generally is not, and that difference is
+-- what decides which edges the body can rest on.
+local function poly_centroid(verts, n)
+    local area2, cxs, cys = 0, 0, 0
+    for i = 1, n do
+        local j = i % n + 1
+        local xi, yi = verts[(i - 1) * 2 + 1], verts[(i - 1) * 2 + 2]
+        local xj, yj = verts[(j - 1) * 2 + 1], verts[(j - 1) * 2 + 2]
+        local cross = xi * yj - xj * yi
+        area2 = area2 + cross
+        cxs = cxs + (xi + xj) * cross
+        cys = cys + (yi + yj) * cross
+    end
+    if math.abs(area2) < 1e-9 then
+        -- Degenerate (zero-area) hull: fall back to the vertex average.
+        local sx, sy = 0, 0
+        for i = 1, n do
+            sx = sx + verts[(i - 1) * 2 + 1]
+            sy = sy + verts[(i - 1) * 2 + 2]
+        end
+        if n > 0 then return sx / n, sy / n end
+        return 0, 0
+    end
+    return cxs / (3 * area2), cys / (3 * area2)
+end
+physics.poly_centroid = poly_centroid
+
 -- Compute the set of angles at which an edge of the convex polygon
 -- lies flat on a horizontal floor (outward normal pointing down) AND
--- the center of mass sits above that edge — the body's gravity-stable
+-- the centre of mass sits above that edge -- the body's gravity-stable
 -- rest orientations. For a box this gives the four axis-aligned angles
 -- {0, ±π/2, π}; for an arbitrary convex hull it gives the exact resting
 -- pose the body would assume under gravity.
 -- Each entry is a single angle in [-π, π].
-local function compute_stable_angles(verts, n)
+--
+-- The centre of mass is the hull's area CENTROID, not the pivot. Sprite hulls
+-- are built around the sprite's bounding-box centre, which for an asymmetric
+-- figure (a plushie with a heavy head, say) is nowhere near the centroid, so
+-- assuming the pivot was the CoM admitted resting poses the body would
+-- actually topple out of -- and rejected the ones it really falls into.
+-- Stability requires the CoM to project INSIDE the supporting edge, which is a
+-- two-sided test; the old single comparison only checked the first vertex, so
+-- an edge the CoM overhung on the far side still counted as stable.
+local function compute_stable_angles(verts, n, com_x, com_y)
+    if not com_x then
+        com_x, com_y = poly_centroid(verts, n)
+    end
     local angles = {}
     for i = 1, n do
         local j = i % n + 1
         local xi, yi = verts[(i - 1) * 2 + 1], verts[(i - 1) * 2 + 2]
         local xj, yj = verts[(j - 1) * 2 + 1], verts[(j - 1) * 2 + 2]
         local dx, dy = xj - xi, yj - yi
-        local r = math.sqrt(dx * dx + dy * dy)
-        if r > 1e-9 then
-            -- Edge direction is (dx, dy). The edge is horizontal with
-            -- the outward normal pointing down (toward the floor) at:
-            --   a = atan2(-dy, dx) + π  (wrap to [-π, π])
-            -- At that angle the edge is flat on the floor. Stability:
-            -- the second derivative of potential energy is proportional
-            -- to (v_i · edge_dir) / r, so the edge is a stable rest
-            -- pose when v_i · edge_dir < 0 (CoM on the interior side).
-            local a = wrap_angle(atan2(-dy, dx) + math.pi)
-            if xi * dx + yi * dy < 0 then
+        local d2 = dx * dx + dy * dy
+        if d2 > 1e-18 then
+            -- Outward edge normal: one of ±(dy, -dx), whichever points AWAY
+            -- from the centre of mass (winding-order independent, so a hull
+            -- from either chain direction works).
+            local nx, ny = dy, -dx
+            if (com_x - xi) * nx + (com_y - yi) * ny > 0 then
+                nx, ny = -nx, -ny
+            end
+            -- Rotating the body by `a` must bring that outward normal to
+            -- (0, +1) -- straight down in screen coordinates (y grows
+            -- downward), i.e. the edge is flat on the floor and the body is
+            -- above it. atan2 of (0,1) is π/2, so a = π/2 - angle(n).
+            local a = wrap_angle(math.pi / 2 - atan2(ny, nx))
+            -- Stability: the CoM must project onto the edge SEGMENT, not just
+            -- its infinite line. t is the projection parameter along the edge.
+            local t = ((com_x - xi) * dx + (com_y - yi) * dy) / d2
+            if t >= 0 and t <= 1 then
                 angles[#angles + 1] = a
             end
         end
@@ -195,36 +375,41 @@ physics.compute_stable_angles = compute_stable_angles
 -- axis theorem to shift from the centroid to the pivot.
 -- For a box the centroid coincides with the pivot, so this reduces to
 -- (w^2 + h^2) / 12.
-local function poly_inertia(verts, n)
+--
+-- The centroid used for the shift comes from poly_centroid (Cx = Σ(xi+xj)·cross
+-- / (3·area2)). The previous inline version divided by 6·area2, i.e. half the
+-- real offset, so the parallel-axis term was a quarter of its true value and
+-- every asymmetric hull was modelled as noticeably easier to spin about its
+-- pivot than it should be.
+local function poly_inertia(verts, n, com_x, com_y)
     local area2 = 0
-    local cxs, cys = 0, 0
     for i = 1, n do
         local j = i % n + 1
         local xi, yi = verts[(i - 1) * 2 + 1], verts[(i - 1) * 2 + 2]
         local xj, yj = verts[(j - 1) * 2 + 1], verts[(j - 1) * 2 + 2]
-        local cross = xi * yj - xj * yi
-        area2 = area2 + cross
-        cxs = cxs + (xi + xj) * cross
-        cys = cys + (yi + yj) * cross
+        area2 = area2 + xi * yj - xj * yi
     end
     local area = math.abs(area2) / 2
     if area < 1e-9 then
         return 0
     end
-    local cxp = cxs / (6 * area2)
-    local cyp = cys / (6 * area2)
-    local I_c = 0
+    if not com_x then
+        com_x, com_y = poly_centroid(verts, n)
+    end
+    local I_o = 0
     for i = 1, n do
         local j = i % n + 1
         local xi, yi = verts[(i - 1) * 2 + 1], verts[(i - 1) * 2 + 2]
         local xj, yj = verts[(j - 1) * 2 + 1], verts[(j - 1) * 2 + 2]
         local cross = xi * yj - xj * yi
-        I_c = I_c + cross * (xi * xi + yi * yi
+        I_o = I_o + cross * (xi * xi + yi * yi
                            + xi * xj + yi * yj
                            + xj * xj + yj * yj)
     end
-    I_c = math.abs(I_c) / (12 * area)     -- about centroid, per unit mass
-    return I_c + cxp * cxp + cyp * cyp    -- parallel axis to pivot
+    -- I_o is the second moment about the ORIGIN (the pivot), which is exactly
+    -- what the solver wants -- no parallel-axis shift is needed for it. It is
+    -- returned directly; the centroid is only used by the stable-angle test.
+    return math.abs(I_o) / (12 * area)
 end
 
 -- cx, cy is the body CENTER (rotation happens about it). w/h are the full
@@ -268,13 +453,20 @@ local function attach_verts(body, verts)
     body._ry = (maxy - miny) / 2
     body._abx = (minx + maxx) / 2
     body._aby = (miny + maxy) / 2
+    -- Polygon centre of mass (area centroid) in LOCAL body coordinates. The
+    -- pivot (0, 0) is the sprite's bounding-box centre, which for an
+    -- asymmetric hull is not the centroid; the stable-angle test needs the
+    -- real one. Exposed as com_lx/com_ly so callers (and future contact
+    -- solving) can transform it to world space.
+    local com_x, com_y = poly_centroid(verts, n)
+    body.com_lx, body.com_ly = com_x, com_y
     -- Polygon moment of inertia about the pivot (per unit mass).
-    body._inertia = poly_inertia(verts, n)
+    body._inertia = poly_inertia(verts, n, com_x, com_y)
     -- Precompute gravity-stable edge-flat angles (the poses at which
     -- the body naturally rests on a horizontal floor). Used by the
     -- no_snap settling branch so non-axis-aligned polygons still tip
     -- to their true stable orientation.
-    body._stable_angles = compute_stable_angles(verts, n)
+    body._stable_angles = compute_stable_angles(verts, n, com_x, com_y)
 end
 
 function physics.new_box(cx, cy, w, h)
@@ -297,6 +489,20 @@ function physics.new_poly(cx, cy, verts)
     }
     attach_verts(body, verts)
     return body
+end
+
+-- Clear the transient contact state of a body. `prev_settling` persists across
+-- step() calls on purpose (it gates the angle integration of the next frame's
+-- first sub-step, so a hinged settle is not re-dug), which makes it WRONG the
+-- moment something outside the integrator moves the body: a respawn, a grab, a
+-- throw or a shape swap all invalidate the contact the flag refers to, and a
+-- stale `true` would silently skip angle integration on the first sub-step
+-- after the change. Call this whenever the body is repositioned or reshaped
+-- by hand.
+function physics.wake(body)
+    if body then
+        body.prev_settling = false
+    end
 end
 
 -- Transform the body's local verts to world space for the current angle,
@@ -421,8 +627,19 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
     -- position after the push-out -- a stale arm would be offset by the
     -- penetration and exaggerate the spin impulses.
     local cx0, cy0 = box.cx, box.cy
-    box.cx = cx0 + nx * overlap
-    box.cy = cy0 + ny * overlap
+    -- Positional correction with slop + Baumgarte instead of ejecting the
+    -- full overlap in one shot. Pushing out the entire penetration the instant
+    -- it is detected makes a body wedged against two obstacles pop (each
+    -- contact shoves it the full depth in the same pass); leaving contact_slop
+    -- px of allowed penetration and correcting only contact_beta of the excess
+    -- lets the two passes / sub-steps converge smoothly. The velocity response
+    -- below still uses the true normal, so this only softens the position, not
+    -- the bounce.
+    local corr = overlap - opt.contact_slop
+    if corr < 0 then corr = 0 end
+    corr = corr * opt.contact_beta
+    box.cx = cx0 + nx * corr
+    box.cy = cy0 + ny * corr
 
     -- Body velocity relative to the obstacle. With a static obstacle this
     -- collapses to the body's own velocity, so the numbers below are the
@@ -448,18 +665,41 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
             nvn = -vn * opt.restitution
         end
 
-        -- FIX: When the body is entering a resting state on a floor
-        -- (resting and the contact normal faces up, ny < 0), skip the flat
-        -- impact friction (opt.friction) and use the exponential sliding
-        -- decay applied in the resting block below instead. Applying both
-        -- multiplications compounds per sub-step -- the velocity is hit by
-        -- 0.92 * exp(-slide_atten * sdt) on every sub-step, which evaporates
-        -- horizontal momentum almost instantly and causes the abrupt halt.
-        local active_friction = (resting and ny < 0) and 1.0 or opt.friction
-
-        -- Re-emit in the world frame: obstacle motion + resolved relative.
-        box.vx = obx + tvx * active_friction + nvn * nx
-        box.vy = oby + tvy * active_friction + nvn * ny
+        -- Tangential response. Two models (opt.friction_model):
+        --   "impulse": Coulomb friction. The tangential impulse jt that would
+        --      arrest sliding is clamped to mu * jn (jn is the normal impulse
+        --      just applied). This is the physically consistent form -- it
+        --      scales with contact load and cannot compound across a varying
+        --      sub-step count -- but it changes the plushie feel, so it is
+        --      opt-in.
+        --   "damping" (default): the historical tangential velocity damping.
+        --      On a floor the flat opt.friction is skipped in favour of the
+        --      exponential slide decay in the resting block (applying both
+        --      compounds per sub-step and evaporates horizontal momentum).
+        if opt.friction_model == "impulse" then
+            -- Normal impulse magnitude (per unit mass): the change in normal
+            -- velocity, jn = (1 + e) * (-vn) for an impact, or just (-vn) at
+            -- rest (no restitution). Coulomb cap: |jt| <= mu * jn.
+            local jn = nvn - vn            -- final vn (nvn) minus initial (vn)
+            if jn < 0 then jn = 0 end
+            local tlen = math.sqrt(tvx * tvx + tvy * tvy)
+            if tlen > 1e-9 then
+                local jt = tlen            -- impulse to fully stop sliding
+                local cap = opt.mu * jn
+                if jt > cap then jt = cap end
+                local tnx, tny = tvx / tlen, tvy / tlen
+                box.vx = obx + (tvx - jt * tnx) + nvn * nx
+                box.vy = oby + (tvy - jt * tny) + nvn * ny
+            else
+                box.vx = obx + tvx + nvn * nx
+                box.vy = oby + tvy + nvn * ny
+            end
+        else
+            local active_friction = (resting and ny < 0) and 1.0 or opt.friction
+            -- Re-emit in the world frame: obstacle motion + resolved relative.
+            box.vx = obx + tvx * active_friction + nvn * nx
+            box.vy = oby + tvy * active_friction + nvn * ny
+        end
 
         -- Resting on a support from below (screen y is down, so a floor's
         -- outward normal is ny < 0): settle. Horizontal velocity decays via
@@ -467,24 +707,41 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
         -- per sub-step) instead of multiplying by a flat opt.friction that
         -- would aggressively zero vx over 4-to-240 sub-steps. Vertical
         -- velocity decays separately via rest_atten so the body eases onto
-        -- the surface. The support's top is recorded so the settle block
-        -- below can hinge the topple on the contact point.
+        -- the surface. The contact normal AND point are recorded so the
+        -- settle block below can correct penetration along the true normal
+        -- (correct for slanted polygon contacts, not just horizontal floors)
+        -- and hinge the topple on the contact point.
         if resting and ny < 0 then
             st.rested = true
-            st.floor_top = ob.y
+            st.floor_top = ob.y     -- informational (horizontal supports)
+            st.contact_nx, st.contact_ny = nx, ny
+            -- Support-plane offset along the contact normal: the obstacle's
+            -- extreme projection in the +n direction. Penetration of any body
+            -- vertex v is then plane_d - (v · n), which is exact for slanted
+            -- polygon-edge normals as well as for the axis-aligned faces --
+            -- unlike the old "floor_top minus vertex y", which silently
+            -- assumed a horizontal support.
+            local pd = -math.huge
+            for k = 0, 3 do
+                local vx = ob.x + (k % 2) * ob.w
+                local vy = ob.y + math.floor(k / 2) * ob.h
+                local d = vx * nx + vy * ny
+                if d > pd then pd = d end
+            end
+            st.plane_d = pd
             -- Decay the relative velocity about the CONTACT normal (not the
             -- world axes): the normal component rests, the tangential one
             -- slides. This is correct for slanted contacts too, and decays
             -- relative to the obstacle instead of absolutely.
             local tx, ty = -ny, nx
-            local rvx = box.vx - obx
-            local rvy = box.vy - oby
-            local vn = rvx * nx + rvy * ny
-            local vt = rvx * tx + rvy * ty
-            vn = vn * math.exp(-opt.rest_atten * sdt)
-            vt = vt * math.exp(-opt.slide_atten * sdt)
-            box.vx = obx + vn * nx + vt * tx
-            box.vy = oby + vn * ny + vt * ty
+            local rrvx = box.vx - obx
+            local rrvy = box.vy - oby
+            local rvn = rrvx * nx + rrvy * ny
+            local rvt = rrvx * tx + rrvy * ty
+            rvn = rvn * math.exp(-opt.rest_atten * sdt)
+            rvt = rvt * math.exp(-opt.slide_atten * sdt)
+            box.vx = obx + rvn * nx + rvt * tx
+            box.vy = oby + rvn * ny + rvt * ty
             st.settling = true
             -- Fall through (no early return): the contact-point reach is
             -- computed below, and the friction impulse at that point feeds
@@ -493,58 +750,66 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
             -- instant its foot touched the ground.
         end
 
-        -- Contact point: the deepest vertex of the polygon along the
-        -- incoming normal (the vertex most pressed into the obstacle).
-        -- Finding the MINIMUM projection (not maximum) selects the actual
-        -- contact point rather than the vertex farthest from it. Using the
-        -- exact vertex position (not -n * reach) preserves the full 2D
-        -- torque arm for correct spin direction on tilted contacts.
-        local min_d, best_k = math.huge, 1
+        -- Contact manifold: the deepest vertex of the polygon along the
+        -- incoming normal is the primary contact, but a body resting on a
+        -- flat edge really touches at TWO points. Resolving only the single
+        -- deepest vertex makes the support alternate between the two corners
+        -- and buzz. Collect every vertex within manifold_tol of the deepest
+        -- projection and share the spin impulse across them: on a flat rest
+        -- the two corners' torque arms are equal and opposite, so their
+        -- contributions cancel and the pose stays still, while a single
+        -- tilted contact still spins the body as before.
+        local min_d = math.huge
         for k = 1, n do
             local d = (wvx[k] - cx0) * nx + (wvy[k] - cy0) * ny
-            if d < min_d then
-                min_d = d
-                best_k = k
-            end
+            if d < min_d then min_d = d end
         end
-        -- Torque arm from the body pivot (cx0, cy0), not the world AABB
-        -- centre, so asymmetric sprite hulls get correct spin
-        -- direction/magnitude.
-        local rxp = wvx[best_k] - cx0
-        local ryp = wvy[best_k] - cy0
 
-        -- Surface velocity at the contact point includes angular motion:
-        -- v_contact = v + ω × r. In 2D screen coords (y-down, ω positive
-        -- = clockwise), ω × r = (-ω * ry, ω * rx). Without this term the
-        -- engine never senses that rolling-without-slip has been achieved
-        -- (v_contact never zeroes), so friction injects spin every sub-step
-        -- until capped by max_spin -- the unnatural rotational acceleration.
-        local cvx = (box.vx - obx) - box.omega * ryp
-        local cvy = (box.vy - oby) + box.omega * rxp
-        -- Tangential component: project contact velocity onto the tangent
-        -- t = (-ny, nx), perpendicular to the normal.
-        local tvx = cvx - (cvx * nx + cvy * ny) * nx
-        local tvy = cvy - (cvx * nx + cvy * ny) * ny
-
-        -- Spin impulse: the friction at the contact point exerts a torque
-        -- τ = r × F_friction. Using the corrected contact radius r and the
-        -- true tangential velocity (with angular contribution) means that
-        -- as the body spins up, contact velocity drops toward zero and the
-        -- impulse naturally tapers off -- the body reaches a stable roll
-        -- instead of runaway spin.
-        --
-        -- A body settling near-rest on a floor support is exempt: the
-        -- settle spring owns omega there, and the impulse would "see" the
-        -- pinned topple rotation as sliding and brake it (a near-rest
-        -- topple would take minutes instead of seconds). Rolling bodies
-        -- move above sleep_speed, so they still receive the impulse --
-        -- only the near-rest settle is exempt.
-        local inertia = rxp * rxp + ryp * ryp + box._inertia
+        -- A body settling near-rest on a floor support is exempt from the
+        -- spin impulse: the settle spring owns omega there, and the impulse
+        -- would "see" the pinned topple rotation as sliding and brake it (a
+        -- near-rest topple would take minutes instead of seconds). Rolling
+        -- bodies move above sleep_speed, so they still receive the impulse.
         local near_rest_settle = resting and ny < 0
             and math.abs(box.vx) + math.abs(box.vy) < opt.sleep_speed
-        if not near_rest_settle and inertia > 1e-9 then
-            box.omega = box.omega
-                - (rxp * tvy - ryp * tvx) * opt.spin_impulse / inertia
+
+        if not near_rest_settle then
+            -- Count manifold points first so the impulse can be averaged.
+            local mcount = 0
+            for k = 1, n do
+                local d = (wvx[k] - cx0) * nx + (wvy[k] - cy0) * ny
+                if d <= min_d + opt.manifold_tol then
+                    mcount = mcount + 1
+                end
+            end
+            local wshare = mcount > 0 and (1 / mcount) or 1
+            for k = 1, n do
+                local d = (wvx[k] - cx0) * nx + (wvy[k] - cy0) * ny
+                if d <= min_d + opt.manifold_tol then
+                    -- Torque arm from the body pivot (cx0, cy0), not the world
+                    -- AABB centre, so asymmetric sprite hulls get correct spin
+                    -- direction/magnitude.
+                    local rxp = wvx[k] - cx0
+                    local ryp = wvy[k] - cy0
+                    -- Surface velocity at the contact point includes angular
+                    -- motion: v_contact = v + ω × r. In 2D screen coords
+                    -- (y-down, ω positive = clockwise), ω × r = (-ω*ry, ω*rx).
+                    -- Without this term the engine never senses that
+                    -- rolling-without-slip is achieved (v_contact never zeroes)
+                    -- and injects spin every sub-step until capped by max_spin.
+                    local cvx = (box.vx - obx) - box.omega * ryp
+                    local cvy = (box.vy - oby) + box.omega * rxp
+                    local dot = cvx * nx + cvy * ny
+                    local ttvx = cvx - dot * nx
+                    local ttvy = cvy - dot * ny
+                    local inertia = rxp * rxp + ryp * ryp + box._inertia
+                    if inertia > 1e-9 then
+                        box.omega = box.omega
+                            - (rxp * ttvy - ryp * ttvx)
+                              * opt.spin_impulse * wshare / inertia
+                    end
+                end
+            end
         end
     end
     return true
@@ -566,6 +831,36 @@ function physics.resolve(box, ob, opt, sdt, st)
     return hit
 end
 
+-- Positional correction after a settle hinge rotation. Rotating the body about
+-- its contact point can press another vertex into the support; the general
+-- contact correction only notices on the NEXT sub-step, which shows up as a
+-- faint buzz for polygon hulls resting on imperfect contacts. Correct a
+-- Baumgarte fraction of the residual penetration right away, measured along
+-- the recorded CONTACT NORMAL rather than straight down -- a polygon edge can
+-- meet an AABB along a slanted minimum-penetration axis, where a purely
+-- vertical correction is both too small and pointed the wrong way.
+-- Returns true when the body was moved (its world verts are then rebuilt).
+local function settle_correct(box, opt, st, cos_a, sin_a)
+    local nx, ny = st.contact_nx, st.contact_ny
+    if not nx or not st.plane_d then return false end
+    world_verts(box, cos_a, sin_a)
+    local wvx, wvy = box._wvx, box._wvy
+    local min_d = math.huge
+    for i = 1, box._n do
+        local d = wvx[i] * nx + wvy[i] * ny
+        if d < min_d then min_d = d end
+    end
+    local penetration = st.plane_d - min_d
+    if penetration > 0 then
+        local corr = penetration * opt.baumgarte_beta
+        box.cx = box.cx + nx * corr
+        box.cy = box.cy + ny * corr
+        world_verts(box, cos_a, sin_a)
+        return true
+    end
+    return false
+end
+
 -- Integrate the body forward by dt seconds against the obstacles.
 -- `opt` may be a partial table; it is merged over the defaults so callers
 -- only need to set the options they care about. The merge result is cached
@@ -581,8 +876,11 @@ function physics.step(box, dt, obstacles, opt)
     -- velocity can be thousands of px/s, and fixed 4 substeps would then
     -- move the body tens of thousands of px per sub-step -- straight
     -- through any wall thinner than that jump. Scale the sub-step count so
-    -- a single sub-step never sweeps more than ~4px of travel. This makes
-    -- wall crossing impossible regardless of dt or terminal velocity.
+    -- a single sub-step never sweeps more than opt.substep_travel px. This
+    -- makes wall crossing impossible up to the max_substeps ceiling: with the
+    -- defaults (4px travel, 2400 steps, max_dt 0.1) a sub-step is at worst
+    -- 41.7us, so tunneling an 8px wall would take ~190k px/s. Beyond that the
+    -- off-screen recovery in box:step is the backstop.
     -- Adaptive sub-step count covers BOTH linear and angular sweep, so a fast
     -- spin cannot tunnel or visually sweep through a thin obstacle either.
     -- Linear and angular sweep distances per frame, in px: speed * dt for
@@ -594,8 +892,8 @@ function physics.step(box, dt, obstacles, opt)
     local linear_dist = math.max(math.abs(box.vx), math.abs(box.vy)) * dt
     local spin_dist = math.abs(box.omega) * radius * dt
     local step_dist = linear_dist + spin_dist
-    local substeps = opt.substeps + math.floor(step_dist / 4)
-    if substeps > 240 then substeps = 240 end
+    local substeps = opt.substeps + math.floor(step_dist / opt.substep_travel)
+    if substeps > opt.max_substeps then substeps = opt.max_substeps end
     local sdt = dt / substeps
     local st = { rested = false }
     local was_settling = box.prev_settling or false
@@ -605,7 +903,16 @@ function physics.step(box, dt, obstacles, opt)
         box.vy = box.vy + opt.gravity * sdt
         -- Linear (air) drag: exponential decay so it is sub-step-count
         -- independent (with adaptive sub-stepping the count varies 4..240).
-        box.vx = box.vx * math.exp(-(1 - opt.damping) * 60 * sdt)
+        -- Applied to BOTH axes -- this is air drag on the body's velocity, and
+        -- damping only vx made the option a horizontal-only brake that
+        -- contradicted its own name (and let vertical motion coast
+        -- undamped, so a bouncing body lost energy only through
+        -- restitution). With the default 0.9985 the vertical effect is a
+        -- 0.09/s decay: terminal velocity stays far above any real throw,
+        -- so this corrects the model without changing the feel.
+        local drag = math.exp(-(1 - opt.damping) * 60 * sdt)
+        box.vx = box.vx * drag
+        box.vy = box.vy * drag
 
         -- Velocity is never clamped: flings may move the box arbitrarily
         -- fast. Extreme speeds in a lag frame (dt near max_dt) could in
@@ -715,6 +1022,12 @@ function physics.step(box, dt, obstacles, opt)
                     end
                     box.omega = box.omega
                         * math.exp(-(1 - opt.rest_damping) * 60 * sdt)
+                    -- Rolling advances the angle, which can dig a vertex in;
+                    -- correct along the contact normal (no hinge translation,
+                    -- so this cannot add the free rolling displacement the
+                    -- hinge used to).
+                    settle_correct(box, opt, st,
+                                   math.cos(box.angle), math.sin(box.angle))
                 else
                     -- Near rest: gently settle toward the nearest
                     -- gravity-stable edge-flat pose. A very weak spring --
@@ -759,6 +1072,12 @@ function physics.step(box, dt, obstacles, opt)
                     box.angle = box.angle + dstep
                     box.cx = px + cos_d * ox - sin_d * oy
                     box.cy = py + sin_d * ox + cos_d * oy
+                    -- The hinge rotation may have pressed another hull vertex
+                    -- into the support; correct that residual penetration
+                    -- along the contact normal now instead of buzzing on it
+                    -- until the next sub-step's resolve pass.
+                    settle_correct(box, opt, st,
+                                   math.cos(box.angle), math.sin(box.angle))
                 end
             else
                 local da = stable_target(box.angle) - box.angle
@@ -776,15 +1095,23 @@ function physics.step(box, dt, obstacles, opt)
                     box.angle = box.angle + dstep
                     box.cx = px + cos_d * ox - sin_d * oy
                     box.cy = py + sin_d * ox + cos_d * oy
-                    -- Baumgarte positional stabilization: correct a fraction of
-                    -- the penetration per sub-step so the pivot follows the
-                    -- corner smoothly instead of jumping.
-                    box.cy = box.cy + opt.baumgarte_beta * (st.floor_top - py)
+                    -- Baumgarte positional stabilization along the contact
+                    -- normal: correct a fraction of the residual penetration
+                    -- so the pivot follows the corner smoothly. Using the
+                    -- recorded normal (not a bare vertical delta) keeps this
+                    -- correct if the support contact was slanted.
+                    settle_correct(box, opt, st,
+                                   math.cos(box.angle), math.sin(box.angle))
                 else
-                    -- Already nearly aligned: just damp the residual spin; no
-                    -- positional correction needed.
+                    -- Already nearly aligned: just damp the residual spin.
+                    -- The position still gets its Baumgarte nudge, otherwise
+                    -- the body would sit permanently contact_slop px inside
+                    -- the surface (the general contact correction stops at the
+                    -- slop by design); with it, a fully settled body rests
+                    -- flush.
                     box.omega = box.omega
                         * math.exp(-(1 - opt.rest_damping) * 60 * sdt)
+                    settle_correct(box, opt, st, cos_a, sin_a)
                 end
             end
         end
@@ -858,21 +1185,28 @@ end
 -- along. A small separating velocity is set along the escape normal so the
 -- body leaves the seam with momentum rather than settling right back onto it.
 -- angle is left untouched (the box is pushed, not spun). Returns the number
--- of ejection iterations performed (0 => the body was already free).
-function physics.unclip(box, obstacles, opt, max_iter)
+-- of ejection iterations performed (0 => the body was already free) plus the
+-- escape normal of the final push, so a caller can blend its own velocity
+-- with the ejection instead of losing it.
+--
+-- `keep_velocity` suppresses the velocity overwrite: box:release_toss uses it
+-- so a throw that happens to start inside geometry is preserved rather than
+-- replaced by the ejection shove.
+function physics.unclip(box, obstacles, opt, max_iter, keep_velocity)
     max_iter = max_iter or 8
-    opt = opt or physics.options
+    opt = merge_options(opt)
     local count = 0
     local cos_a, sin_a = math.cos(box.angle), math.sin(box.angle)
     world_verts(box, cos_a, sin_a)
     local wvx, wvy, n = box._wvx, box._wvy, box._n
     local rx, ry = box._rx, box._ry
+    local esc_nx, esc_ny = 0, 0
     for _ = 1, max_iter do
         local best_o, best_nx, best_ny = nil, 0, 0
         for i = 1, #obstacles do
             local ob = obstacles[i]
-             local dcx = box._abx - (ob.x + ob.w / 2)
-             local dcy = box._aby - (ob.y + ob.h / 2)
+            local dcx = box._abx - (ob.x + ob.w / 2)
+            local dcy = box._aby - (ob.y + ob.h / 2)
             -- AABB broad-phase using the body's world AABB: if the AABBs
             -- are separated, the SAT cannot be.
             if math.abs(dcx) <= ob.w / 2 + rx
@@ -895,15 +1229,24 @@ function physics.unclip(box, obstacles, opt, max_iter)
         -- The body moved: rebuild its world verts for the next pass.
         world_verts(box, math.cos(box.angle), math.sin(box.angle))
         rx, ry = box._rx, box._ry
-        -- Overwrite velocity with a modest separating shove; the body was
-        -- wedged, so it should leave the wall rather than inherit whatever
-        -- spawn velocity happened to push it deeper.
-        local push = 90
-        box.vx, box.vy = best_nx * push, best_ny * push
-        box.omega = 0
+        esc_nx, esc_ny = best_nx, best_ny
+        if not keep_velocity then
+            -- Overwrite velocity with a modest separating shove; the body was
+            -- wedged, so it should leave the wall rather than inherit whatever
+            -- spawn velocity happened to push it deeper.
+            local push = opt.unclip_push
+            box.vx, box.vy = best_nx * push, best_ny * push
+            box.omega = 0
+        end
         count = count + 1
     end
-    return count
+    if count > 0 then
+        -- The body was teleported: any settling state it had refers to a
+        -- contact that no longer exists, so the next step must integrate the
+        -- angle normally instead of assuming a live hinge.
+        box.prev_settling = false
+    end
+    return count, esc_nx, esc_ny
 end
 
 return physics
