@@ -81,6 +81,13 @@ local sprite = {}
 -- with it the WM) for minutes. 4096x4096 is far above any plushie sprite.
 sprite.max_pixels = 4096 * 4096
 
+-- Alpha cutoff for treating a texel as opaque when scanning the collision
+-- bounding box / hull. 0 = any non-transparent pixel counts (the original
+-- behaviour). Raising it (e.g. 16) drops faint anti-aliased / halo edge
+-- pixels from the collision shape, which also keeps a light PNG matte from
+-- showing as a visible halo. It does NOT change the painted sprite.
+sprite.alpha_threshold = 0
+
 -- Cairo stores ARGB32 in NATIVE byte order, so the alpha byte of pixel (x,y)
 -- is at data + y*stride + x*4 + 3 on little-endian machines (B,G,R,A) and at
 -- offset + 0 on big-endian ones (A,R,G,B). Probing the ABI once and picking the
@@ -460,7 +467,7 @@ function sprite.load(path, scale)
         local minx, miny, maxx, maxy = sw - 1, sh - 1, -1, -1
         for y = 0, sh - 1 do
             for x = 0, sw - 1 do
-                if pixel_alpha_fn(x, y) > 0 then
+                if pixel_alpha_fn(x, y) > sprite.alpha_threshold then
                     if x < minx then minx = x end
                     if x > maxx then maxx = x end
                     if y < miny then miny = y end
@@ -600,16 +607,23 @@ function sprite.load(path, scale)
     local function paint(cr)
         cr:save()
         -- Replace the destination pixels (including transparent ones) with the
-        -- source, instead of the default OVER blend. The renderer clears the
-        -- surface first, so any transparent sprite texel must also ERASE the
-        -- previous frame's pixels -- otherwise old frames linger inside the
-        -- sprite's silhouette / bounding box ("inverse ghosting").
+        -- source, instead of the default OVER blend. Because paint() covers
+        -- the whole surface and the source pattern uses EXTEND_NONE,
+        -- transparent sprite texels (and everything outside the sprite) ERASE
+        -- the previous frame in one pass -- no separate CLEAR, no white edge
+        -- flash, no "inverse ghosting".
         cr:set_operator(cairo.Operator.SOURCE)
         cr:translate(-com_x, -com_y)
         cr:translate(-cx * scale, -cy * scale)
         cr:scale(scale, scale)
         cr:set_source_surface(surf, 0, 0)
-        cr:get_source():set_filter(cairo.Filter.NEAREST)
+        local pattern = cr:get_source()
+        if pattern then
+            -- Outside the sprite surface must be transparent, never repeated
+            -- or padded, or the edge texels would smear into a halo.
+            pattern:set_extend(cairo.Extend.NONE)
+            pattern:set_filter(cairo.Filter.NEAREST)
+        end
         cr:paint()
         cr:restore()
     end
