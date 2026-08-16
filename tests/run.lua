@@ -639,5 +639,26 @@ do
     end
 end
 
+-- 27) Items 11/12: a body resting on a moving support is "at rest" RELATIVE
+-- to that support. The near-rest settle test and the final snap-to-pose must
+-- use the support-relative speed, and the snap must leave the body riding
+-- along at the support's velocity instead of being zeroed in world space. If
+-- either were broken, the body would be frozen at world vx ~ 0 on a fast
+-- conveyor instead of being dragged with it.
+do
+    local floor = { x = -5000, y = 300, w = 20000, h = 8, vx = 300, vy = 0 }
+    local b = physics.new_box(0, 300 - 22, 44, 44)
+    local c = cfg { friction_model = "impulse", mu = 0.9, no_snap = false }
+    for _ = 1, 900 do physics.step(b, 1 / 120, { floor }, c) end
+    local rel = math.abs(b.vx - 300) + math.abs(b.vy)
+    ok("body rides a moving support (relative rest)", rel < 1,
+       string.format("rel=%.3f vx=%.1f", rel, b.vx))
+    ok("body is dragged with the support, not frozen in world space",
+       b.vx > 250, "vx=" .. b.vx)
+    ok("relative speed within sleep tolerance",
+       math.abs(b.vx - 300) < physics.options.sleep_speed,
+       "vx=" .. b.vx)
+end
+
 print(string.format("\n%d passed, %d failed", passed, failed))
 os.exit(failed > 0 and 1 or 0)

@@ -677,19 +677,50 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
         --      exponential slide decay in the resting block (applying both
         --      compounds per sub-step and evaporates horizontal momentum).
         if opt.friction_model == "impulse" then
+            -- Coupled Coulomb friction (item 13). The tangential impulse is
+            -- derived from the CONTACT-POINT velocity, which includes angular
+            -- motion (v_contact = v + ω × r), not just the body's linear
+            -- slide, and is applied to BOTH linear and angular velocity
+            -- through the contact's effective mass. This approaches
+            -- rolling-without-slip and removes the old decoupling where spin
+            -- was only handled later by the separate spin-impulse block.
             -- Normal impulse magnitude (per unit mass): the change in normal
             -- velocity, jn = (1 + e) * (-vn) for an impact, or just (-vn) at
             -- rest (no restitution). Coulomb cap: |jt| <= mu * jn.
             local jn = nvn - vn            -- final vn (nvn) minus initial (vn)
             if jn < 0 then jn = 0 end
+            -- Contact point: body vertex deepest along the contact normal.
+            local cpx, cpy = cx0, cy0
+            local cmind = math.huge
+            for k = 1, n do
+                local d = (wvx[k] - cx0) * nx + (wvy[k] - cy0) * ny
+                if d < cmind then
+                    cmind = d
+                    cpx, cpy = wvx[k], wvy[k]
+                end
+            end
+            local rx, ry = cpx - cx0, cpy - cy0
+            -- Unit tangent (perpendicular to the normal).
+            local tx, ty = -ny, nx
             local tlen = math.sqrt(tvx * tvx + tvy * tvy)
             if tlen > 1e-9 then
-                local jt = tlen            -- impulse to fully stop sliding
-                local cap = opt.mu * jn
-                if jt > cap then jt = cap end
                 local tnx, tny = tvx / tlen, tvy / tlen
+                -- Contact-point velocity relative to the obstacle, including
+                -- spin (ω × r = (-ω*ry, ω*rx) in y-down screen coords).
+                local cvx = box.vx - obx - box.omega * ry
+                local cvy = box.vy - oby + box.omega * rx
+                local vt = cvx * tnx + cvy * tny
+                -- Effective inverse mass along the tangent: 1 + (r × t)² / I
+                -- with r × t = rx*ty - ry*tx. Because the impulse only ever
+                -- drives vt to (at most) zero, the tangential velocity never
+                -- reverses, so a sliding body cannot be flung backwards.
+                local rxt = rx * ty - ry * tx
+                local I = box._inertia > 1e-9 and box._inertia or 1e-9
+                local inv_m = 1 + (rxt * rxt) / I
+                local jt = math.min(math.abs(vt) / inv_m, opt.mu * jn)
                 box.vx = obx + (tvx - jt * tnx) + nvn * nx
                 box.vy = oby + (tvy - jt * tny) + nvn * ny
+                box.omega = box.omega - jt * rxt / I
             else
                 box.vx = obx + tvx + nvn * nx
                 box.vy = oby + tvy + nvn * ny
@@ -715,6 +746,10 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
             st.rested = true
             st.floor_top = ob.y     -- informational (horizontal supports)
             st.contact_nx, st.contact_ny = nx, ny
+            -- Remember the support's velocity so resting tests (below and in
+            -- the step-level snap) can be evaluated relative to the support
+            -- instead of in world space (item 11).
+            st.support_vx, st.support_vy = obx, oby
             -- Support-plane offset along the contact normal: the obstacle's
             -- extreme projection in the +n direction. Penetration of any body
             -- vertex v is then plane_d - (v · n), which is exact for slanted
@@ -769,9 +804,12 @@ local function resolve(box, ob, opt, sdt, st, wvx, wvy, rx, ry, n)
         -- spin impulse: the settle spring owns omega there, and the impulse
         -- would "see" the pinned topple rotation as sliding and brake it (a
         -- near-rest topple would take minutes instead of seconds). Rolling
-        -- bodies move above sleep_speed, so they still receive the impulse.
+        -- bodies move above sleep_speed relative to the support, so they
+        -- still receive the impulse.
+        local rel_vx = box.vx - (st.support_vx or 0)
+        local rel_vy = box.vy - (st.support_vy or 0)
         local near_rest_settle = resting and ny < 0
-            and math.abs(box.vx) + math.abs(box.vy) < opt.sleep_speed
+            and math.abs(rel_vx) + math.abs(rel_vy) < opt.sleep_speed
 
         if not near_rest_settle then
             -- Count manifold points first so the impulse can be averaged.
@@ -895,7 +933,7 @@ function physics.step(box, dt, obstacles, opt)
     local substeps = opt.substeps + math.floor(step_dist / opt.substep_travel)
     if substeps > opt.max_substeps then substeps = opt.max_substeps end
     local sdt = dt / substeps
-    local st = { rested = false }
+    local st = { rested = false, support_vx = 0, support_vy = 0 }
     local was_settling = box.prev_settling or false
 
     for _ = 1, substeps do
@@ -1018,6 +1056,14 @@ function physics.step(box, dt, obstacles, opt)
                     -- the settle block owns the angle while was_settling
                     -- (the integration above skips it).
                     if was_settling then
+                        -- Cap the per-sub-step rotation here too: the
+                        -- integrator above only caps it while was_settling is
+                        -- false, so a rolling body hinging on contact would
+                        -- otherwise rotate an uncapped amount (item 10).
+                        local max_step_omega = opt.max_step_angle / sdt
+                        if math.abs(box.omega) > max_step_omega then
+                            box.omega = max_step_omega * sign(box.omega)
+                        end
                         box.angle = box.angle + box.omega * sdt
                     end
                     box.omega = box.omega
@@ -1064,20 +1110,27 @@ function physics.step(box, dt, obstacles, opt)
                         * math.exp(-(1 - opt.rest_damping) * 60 * sdt)
                     -- Hinge the rotation about the contact point (pinned
                     -- corner), so the topple is part of the continuous
-                    -- simulation and carries the landing momentum.
-                    local dstep = box.omega * sdt
-                    local cos_d, sin_d = math.cos(dstep), math.sin(dstep)
-                    local ox = box.cx - px
-                    local oy = box.cy - py
-                    box.angle = box.angle + dstep
-                    box.cx = px + cos_d * ox - sin_d * oy
-                    box.cy = py + sin_d * ox + cos_d * oy
-                    -- The hinge rotation may have pressed another hull vertex
-                    -- into the support; correct that residual penetration
-                    -- along the contact normal now instead of buzzing on it
-                    -- until the next sub-step's resolve pass.
-                    settle_correct(box, opt, st,
-                                   math.cos(box.angle), math.sin(box.angle))
+                    -- simulation and carries the landing momentum. Only on
+                    -- contact sub-steps AFTER the first: while was_settling
+                    -- was false the integrator above already advanced the
+                    -- angle by omega*sdt, so hinging again here would rotate
+                    -- the body twice on its very first contact sub-step
+                    -- (item 9).
+                    if was_settling then
+                        local dstep = box.omega * sdt
+                        local cos_d, sin_d = math.cos(dstep), math.sin(dstep)
+                        local ox = box.cx - px
+                        local oy = box.cy - py
+                        box.angle = box.angle + dstep
+                        box.cx = px + cos_d * ox - sin_d * oy
+                        box.cy = py + sin_d * ox + cos_d * oy
+                        -- The hinge rotation may have pressed another hull
+                        -- vertex into the support; correct that residual
+                        -- penetration along the contact normal now instead of
+                        -- buzzing on it until the next sub-step's resolve pass.
+                        settle_correct(box, opt, st,
+                                       math.cos(box.angle), math.sin(box.angle))
+                    end
                 end
             else
                 local da = stable_target(box.angle) - box.angle
@@ -1088,20 +1141,26 @@ function physics.step(box, dt, obstacles, opt)
                     box.omega = box.omega
                         * math.exp(-(1 - opt.rest_damping) * 60 * sdt)
                         + da * opt.tip_spring * sdt
-                    local dstep = box.omega * sdt
-                    local cos_d, sin_d = math.cos(dstep), math.sin(dstep)
-                    local ox = box.cx - px
-                    local oy = box.cy - py
-                    box.angle = box.angle + dstep
-                    box.cx = px + cos_d * ox - sin_d * oy
-                    box.cy = py + sin_d * ox + cos_d * oy
-                    -- Baumgarte positional stabilization along the contact
-                    -- normal: correct a fraction of the residual penetration
-                    -- so the pivot follows the corner smoothly. Using the
-                    -- recorded normal (not a bare vertical delta) keeps this
-                    -- correct if the support contact was slanted.
-                    settle_correct(box, opt, st,
-                                   math.cos(box.angle), math.sin(box.angle))
+                    -- Hinge only on contact sub-steps after the first
+                    -- (item 9): the integrator already advanced the angle by
+                    -- omega*sdt this sub-step while was_settling was false, so
+                    -- a second hinge here would double-rotate on first contact.
+                    if was_settling then
+                        local dstep = box.omega * sdt
+                        local cos_d, sin_d = math.cos(dstep), math.sin(dstep)
+                        local ox = box.cx - px
+                        local oy = box.cy - py
+                        box.angle = box.angle + dstep
+                        box.cx = px + cos_d * ox - sin_d * oy
+                        box.cy = py + sin_d * ox + cos_d * oy
+                        -- Baumgarte positional stabilization along the contact
+                        -- normal: correct a fraction of the residual penetration
+                        -- so the pivot follows the corner smoothly. Using the
+                        -- recorded normal (not a bare vertical delta) keeps this
+                        -- correct if the support contact was slanted.
+                        settle_correct(box, opt, st,
+                                       math.cos(box.angle), math.sin(box.angle))
+                    end
                 else
                     -- Already nearly aligned: just damp the residual spin.
                     -- The position still gets its Baumgarte nudge, otherwise
@@ -1142,8 +1201,12 @@ function physics.step(box, dt, obstacles, opt)
     -- the axis-aligned stable_target, so a polygon that landed at an
     -- arbitrary orientation tips to its true resting pose instead of
     -- freezing mid-tilt.
+    -- Snap condition is evaluated relative to the support: a body truly at
+    -- rest rides with a moving support (its world speed can be large) (item 11).
+    local snap_rel_vx = box.vx - (st.support_vx or 0)
+    local snap_rel_vy = box.vy - (st.support_vy or 0)
     if st.rested
-    and math.abs(box.vx) + math.abs(box.vy) < opt.sleep_speed
+    and math.abs(snap_rel_vx) + math.abs(snap_rel_vy) < opt.sleep_speed
     and math.abs(box.omega) < opt.snap_spin then
         local target
         if opt.no_snap and box._stable_angles then
@@ -1165,7 +1228,12 @@ function physics.step(box, dt, obstacles, opt)
             box.angle = box.angle + opt.snap_ease * da
             if math.abs(da) < 1e-4 then
                 box.angle = target
-                box.vx, box.vy, box.omega = 0, 0, 0
+                -- Pin the body to its support instead of zeroing world
+                -- velocity: on a moving support this makes the body ride
+                -- along rather than freeze in world space (item 12).
+                box.vx = st.support_vx or 0
+                box.vy = st.support_vy or 0
+                box.omega = 0
             end
         end
     end
