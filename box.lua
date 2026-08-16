@@ -11,7 +11,6 @@ local gears = require("gears")
 local wibox = require("wibox")
 local awful = require("awful")
 local GLib = require("lgi").GLib
-local cairo = require("lgi").cairo
 local mousegrabber = mousegrabber
 
 local physics = require("simplephys.physics")
@@ -31,17 +30,6 @@ end
 -- detection (one implementation to audit, and no risk of the two layers
 -- disagreeing about which form is available).
 local atan2 = physics.atan2
-
--- Fully clear a cairo surface (erase every pixel, including alpha) so the
--- next paint replaces -- rather than blends over -- the previous frame. This
--- is the core of the inverse-ghosting fix: without it, transparent sprite
--- texels leave the last frame's pixels showing through.
-local function cairo_clear(cr)
-    cr:save()
-    cr:set_operator(cairo.Operator.CLEAR)
-    cr:paint()
-    cr:restore()
-end
 
 local box = {}
 box.__index = box
@@ -111,9 +99,15 @@ function box.new(screen, config)
         height = self.vis,
         bg = self.sprite and "#00000000" or config.color,
         border_width = config.border_width,
-        border_color = config.border_color,
+        -- A rectangular (white) border would read exactly like "white
+        -- flickering around the sprite" while it moves, so keep it fully
+        -- transparent even though border_width is 0.
+        border_color = "#00000000",
         cursor = "grabbing",
     }
+    -- Tracked so set_geometry only re-sends width/height when the size really
+    -- changes (see Fix 4: no resize on every move).
+    self._vis = self.vis
 
     -- The box's face is drawn either as a coloured rectangle or -- when a
     -- sprite is configured -- painted from the sprite's tight bounding box.
@@ -127,19 +121,18 @@ function box.new(screen, config)
     -- hw/hh are read from `self` (not captured) so a sprite swap resizes
     -- the mask correctly.
     self.wibox:set_shape(function(cr, w, h)
-        -- Erase the previous mask entirely; the sprite paint (SOURCE operator)
-        -- then writes the exact silhouette, so transparent holes and a rotated
-        -- bounding box do not leave stale pixels behind ("inverse ghosting").
-        cairo_clear(cr)
         cr:translate(w / 2, h / 2)
         if self.sprite then
-            -- Reuse the texture paint: translate+rotate+NEAREST blit with the
-            -- SOURCE operator (set inside sprite.paint), so the A1 mask surface
-            -- gets the exact silhouette (holes included) and old mask fragments
-            -- are replaced, never blended over.
+            -- No separate CLEAR pass: sprite.paint() uses the SOURCE operator
+            -- with EXTEND_NONE, so it replaces every pixel (transparent
+            -- texels and everything outside the sprite included) in a single
+            -- pass. The old mask is overwritten, not blended over, so there
+            -- is no white edge flash and no "inverse ghosting".
             cr:rotate(self.phys.angle)
             self.sprite.paint(cr)
         else
+            -- Coloured fallback: the mask is re-derived from this path on
+            -- every call, so no stale pixels linger.
             local hw, hh = self.hw, self.hh
             cr:rotate(self.phys.angle)
             cr:rectangle(-hw, -hh, self.w, self.h)
@@ -261,6 +254,7 @@ function box:set_sprite(sp)
         -- Resize the surface (it must fit the new sprite's diagonal) and
         -- repaint immediately.
         self.wibox:geometry { width = self.vis, height = self.vis }
+        self._vis = self.vis
         self.wibox.bg = sp and "#00000000" or self.config.color
         self:set_bgimage(sp)
         self._last_angle = nil
@@ -287,24 +281,13 @@ function box:set_bgimage(sp)
     end
     self.wibox:set_bgimage(function(context, cr, w, h, sprite, ref)
         cr:save()
-        -- Clear the previous frame first: the wibox background is fully
-        -- transparent, and without an explicit clear the transparent parts of
-        -- the sprite would leave old pixels showing through (inverse
-        -- ghosting). sprite.paint() uses the SOURCE operator so it replaces
-        -- the (now-cleared) surface, transparent texels included.
-        cr:set_operator(cairo.Operator.CLEAR)
-        cr:paint()
-        cr:set_operator(cairo.Operator.OVER)
         cr:translate(w / 2, h / 2)
         cr:rotate(ref.phys.angle)
-        -- The sprite's bbox is centred at (-com_x, -com_y) in the COM-based
-        -- body frame, so the clip rect that bounds the repaint must be
-        -- offset there too, or the texture would be painted over by the
-        -- surrounding surface.
-        cr:rectangle(-sprite.com_x - sprite.bw / 2,
-                     -sprite.com_y - sprite.bh / 2,
-                     sprite.bw, sprite.bh)
-        cr:clip()
+        -- No CLEAR and no exact bbox clip. sprite.paint() uses SOURCE +
+        -- EXTEND_NONE, so it replaces the whole wibox surface in one pass and
+        -- transparent / edge texels cannot expose the square wibox background.
+        -- The previous exact clip was a fraction of a pixel too small after
+        -- rotation + subpixel rounding, which produced a white edge seam.
         sprite.paint(cr)
         cr:restore()
     end, sp, self)
@@ -320,18 +303,19 @@ function box:set_geometry()
     local half = self.vis / 2
     local x = math.floor(self.phys.cx - half + 0.5)
     local y = math.floor(self.phys.cy - half + 0.5)
-    -- Only touch the X server when something actually changed: geometry on
-    -- movement, shape+repaint on rotation. Thirteen windows re-applied and
-    -- re-rendered every frame starve the physics timer on loaded machines.
+    -- Move only when the position actually changed. Resending width/height on
+    -- every frame (even unchanged) triggers extra resize/expose handling that
+    -- can flash the square wibox around the sprite, so the size is only
+    -- re-sent when it genuinely changes (sprite swap / resize).
     local moved = x ~= (self._gx or math.huge) or y ~= (self._gy or math.huge)
     if moved then
         self._gx, self._gy = x, y
-        self.wibox:geometry {
-            x = x,
-            y = y,
-            width = self.vis,
-            height = self.vis,
-        }
+        self.wibox:geometry { x = x, y = y }
+    end
+    if self._vis ~= self.vis then
+        self._vis = self.vis
+        self.wibox:geometry { width = self.vis, height = self.vis }
+        self._last_angle = nil
     end
     local changed = math.abs(self.phys.angle - (self._last_angle or math.huge)) >= 0.01
     if changed then
